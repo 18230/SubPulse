@@ -1,0 +1,10 @@
+# Pin mlx 0.32.5 so macOS 14.0 arm64 wheels remain available (0.33.0+ dropped macOS 14 wheels).
+mlx==0.32.5
+mlx-metal==0.32.5
+mlx-qwen3-asr>=0.4.4
+mlx-lm>=0.30.0
+numpy>=2.0
+onnxruntime>=1.22,<2
+
+websockets==16.1.1
+cryptography==51.0.1

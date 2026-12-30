@@ -1,0 +1,31 @@
+# macOS & IDE
+.DS_Store
+*.swp
+*.swo
+
+# Build artifacts & local virtualenvs
+.build/
+SubPulse.app/
+engine/.venv/
+engine/__pycache__/
+**/__pycache__/
+*.pyc
+dist/
+
+# Android generated files
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+
+# Secrets, keystores, certificates, pairing data, logs
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+*signing.properties
+mobile.json
+*.log

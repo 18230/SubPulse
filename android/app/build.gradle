@@ -1,0 +1,50 @@
+plugins { id 'com.android.application' version '9.3.2' }
+
+def signingProps = new Properties()
+def signingFile = new File(System.getProperty('user.home'), 'Library/Application Support/SubPulse/Signing/android-signing.properties')
+if (signingFile.exists()) {
+    signingFile.withInputStream { signingProps.load(it) }
+}
+
+android {
+    namespace 'com.subpulse.mobile'
+    compileSdk 37
+    defaultConfig {
+        applicationId 'com.subpulse.mobile'
+        minSdk 29
+        targetSdk 36
+        versionCode 15
+        versionName '0.9.0'
+    }
+    signingConfigs {
+        if (signingProps.containsKey('storeFile') && new File(signingProps.getProperty('storeFile')).exists()) {
+            release {
+                storeFile file(signingProps.getProperty('storeFile'))
+                storePassword signingProps.getProperty('storePassword')
+                keyAlias signingProps.getProperty('keyAlias')
+                keyPassword signingProps.getProperty('keyPassword')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (signingConfigs.findByName('release') != null) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
+        }
+    }
+    testOptions { unitTests.includeAndroidResources = true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.google.zxing:core:3.5.3'
+}

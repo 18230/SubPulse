@@ -1,0 +1,21 @@
+SubPulse v0.9.0 · macOS + Android 本地实时双语字幕与手机语音输入
+
+适用环境：
+- Mac 端：Apple Silicon（M 系列），macOS 14.0 或更高版本（内置独立 Python 3.13、MLX 0.32.5、Silero VAD，无需另装环境）。
+- 安卓端：Android 10 至 Android 16。
+
+安装步骤：
+1. 将 SubPulse.app 拖入 Applications（应用程序）并打开。
+   - 若跨机器拷贝遇到 Gatekeeper 提示「无法验证开发者」，请到「系统设置 → 隐私与安全性」点击「仍要打开」，或执行：
+     xattr -cr /Applications/SubPulse.app
+2. 在「模型管理」下载所选模型（默认约 1.73 GB，保存在 ~/Library/Application Support/SubPulse/Models/）。
+3. Mac 本机字幕：菜单栏点「开始实时翻译」，按提示授予「录屏与系统录音」权限。
+4. 手机直连：安装配套的 SubPulse-0.9.0-android.apk，保持手机与 Mac 在同一局域网。
+   - Mac 端「手机服务」默认开启，打开手机 App 即可自动连接，无需扫码或手动输入 IP。
+   - 实时翻译默认授权共享「整个屏幕」音频（Android 10–16）。
+   - 语音输入：长按手机中间圆形麦克风按钮说话、上滑取消、松开完成，识别结果同步显示在 Mac 悬浮框并回显到手机。
+5. 语音直接输入到光标输入框需要在 Mac「系统设置 → 隐私与安全性 → 辅助功能」勾选 SubPulse；未授权或光标不在输入框内时自动复制到剪贴板。
+
+安全提示：
+- 免扫码模式默认允许同局域网手机连接与输入，建议仅在可信家庭 Wi-Fi 下使用；公共网络请在 Mac 设置中关闭「手机服务」。
+- 诊断日志 ~/Library/Logs/SubPulse.log 中的语音输入仅记录元数据，不包含转写正文。

@@ -1,0 +1,1194 @@
+import Foundation
+import Combine
+import AppKit
+import AVFoundation
+
+@MainActor
+final class SubtitleCoordinator: ObservableObject {
+    @Published private(set) var status: EngineStatus = .idle
+    @Published private(set) var isListening: Bool = false
+    @Published private(set) var finalLine: SubtitleEntry?
+    @Published private(set) var draftLine: SubtitleEntry?
+    @Published private(set) var history: [SubtitleEntry] = []
+    @Published private(set) var warningMessage: String?
+    @Published private(set) var lastLatencyMs: Int = 0
+    @Published private(set) var lastMTLatencyMs: Int = 0
+    @Published private(set) var lastRTF: Double = 0
+    @Published private(set) var audioLevel: Float = 0
+    @Published private(set) var isSpeechActive: Bool = false
+    @Published private(set) var statusLogLines: [String] = []
+
+    @Published private(set) var cacheItems: [ModelCacheItem] = []
+    @Published private(set) var cacheBusy = false
+    @Published private(set) var cacheError: String?
+    @Published private(set) var loadingMessage: String?
+
+    @Published private(set) var downloadingID: String?
+    @Published private(set) var downloadBytes: Int64 = 0
+    @Published private(set) var downloadTotal: Int64 = 0
+    @Published private(set) var preparingModels = false
+    private var downloader: ModelDownload?
+
+    var requiredModels: [String] {
+        [settings.selectedModel.rawValue] + (settings.translationBackend == .localHyMT ? [settings.selectedMTModel.rawValue] : [])
+    }
+
+    var modelControlsLocked: Bool { preparingModels || starting || demoRunning || isListening }
+
+    func selectModel(_ id: String) {
+        if let asr = ASRModelOption(rawValue: id) {
+            settings.selectedModel = asr
+        } else if let mt = MTModelOption(rawValue: id) {
+            settings.selectedMTModel = mt
+            settings.translationBackend = .localHyMT
+        }
+    }
+
+    func downloadModels(selecting id: String? = nil) {
+        guard !modelControlsLocked else { return }
+        Task {
+            do {
+                try await prepareModels(id.map { [$0] } ?? requiredModels)
+                if let id { selectModel(id) }
+                status = .idle
+            } catch {
+                status = .idle
+                cacheError = error is CancellationError ? "已取消下载，可重新下载。" : error.localizedDescription
+            }
+        }
+    }
+
+    func cancelDownload() { downloader?.cancel() }
+
+    private func prepareModels(_ ids: [String]) async throws {
+        guard !preparingModels else { throw CancellationError() }
+        preparingModels = true
+        defer { preparingModels = false; downloader = nil; downloadingID = nil }
+        try await readInventory()
+        for id in ids where !cacheItems.contains(where: { $0.id == id && $0.ready }) {
+            let job = ModelDownload()
+            downloader = job
+            downloadingID = id
+            downloadBytes = 0
+            downloadTotal = 0
+            let name = id.components(separatedBy: "/").last ?? id
+            status = .loadingModel("正在下载 \(name)…")
+            do {
+                try await job.run(model: id, settings: settings) { [weak self] bytes, total in
+                    self?.downloadBytes = bytes
+                    self?.downloadTotal = total
+                }
+                try await readInventory()
+                guard cacheItems.contains(where: { $0.id == id && $0.ready }) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+            } catch {
+                cacheError = error is CancellationError ? "已取消下载" : error.localizedDescription
+                throw error
+            }
+        }
+    }
+
+    private func readInventory() async throws {
+        if !cacheBusy { refreshCache() }
+        for _ in 0..<600 {
+            if !cacheBusy { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        if cacheBusy || cacheError != nil {
+            throw NSError(domain: "SubPulse.Cache", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: cacheError ?? "本地模型检查超时，请重试。"
+            ])
+        }
+    }
+
+    func protects(_ id: String) -> Bool {
+        id == settings.selectedModel.rawValue || id == settings.selectedMTModel.rawValue ||
+        id == currentLoadedModelId || id == currentLoadedMTModelId
+    }
+
+    func refreshCache(removing id: String? = nil) {
+        guard !cacheBusy else { return }
+        if let id, protects(id) { cacheError = "不能删除已选或已加载的模型"; return }
+        do {
+            try ensureBridgeReady()
+            cacheBusy = true
+            cacheError = nil
+            asrBridge?.requestCache(selected: [settings.selectedModel.rawValue, settings.selectedMTModel.rawValue], remove: id)
+        } catch { cacheError = error.localizedDescription }
+    }
+
+    let settings: SettingsStore
+    let audioService = AudioCaptureService()
+    let translationService = TranslationService()
+    private var asrBridge: ASRBridge?
+
+    private var detector: VoiceDetector?
+    private var segmenter = SpeechSegmenter()
+    private var queue = SpeechQueue()
+    private var sequence = 0
+    private var session = 0
+    private var timelineBase = 0.0
+    @Published private(set) var starting = false
+    @Published private(set) var demoRunning = false
+    private var draftCost = 0.0
+    private var draftID: Int?
+    private var latestDraft = 0
+    private var translating: ASRTranscriptionOutput?
+    private var cachedMT: (id: Int, text: String, context: String, model: String, value: String)?
+    private var cachedAPI: (id: Int, text: String, context: [String], model: String, endpoint: String, value: String)?
+    private var apiTasks: [Int: Task<Void, Never>] = [:]
+    private let logQueue = DispatchQueue(label: "com.subpulse.logs", qos: .utility)
+
+    private var levelCancellable: AnyCancellable?
+    private var currentLoadedModelId: String?
+    private var currentLoadedMTModelId: String?
+
+    init(settings: SettingsStore, voiceInput: VoiceInput? = nil) {
+        self.voiceInput = voiceInput ?? VoiceInput()
+        self.settings = settings
+        self.allowVoiceInput = true
+        settings.allowVoiceInput = true
+        let addresses = MobileBridge.addresses
+        self.mobileAddresses = addresses
+        if addresses.contains(settings.lastMobileHost) {
+            self.mobileHost = settings.lastMobileHost
+        } else {
+            self.mobileHost = addresses.first ?? ""
+        }
+        self.levelCancellable = audioService.$inputLevel
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] val in
+                self?.audioLevel = val
+            }
+
+        audioService.onPCMChunk = { [weak self] chunk in
+            self?.handleIncomingPCM(chunk)
+        }
+        audioService.onLog = { [weak self] msg in
+            self?.appendLog(msg)
+        }
+        audioService.onError = { [weak self] msg in
+            guard let self else { return }
+            self.starting = false
+            self.resetPipeline()
+            self.appendLog("音频流错误: \(msg)")
+            self.warningMessage = msg
+            self.isListening = false
+            self.status = .error(msg)
+        }
+    }
+
+    @Published private(set) var mobileMode = false
+    @Published private(set) var mobileOnline = false
+    @Published private(set) var pairingImage: NSImage?
+    @Published var mobileHost = "" {
+        didSet {
+            if !mobileHost.isEmpty && settings.lastMobileHost != mobileHost {
+                settings.lastMobileHost = mobileHost
+            }
+        }
+    }
+    @Published var mobileAddresses = MobileBridge.addresses
+    @Published private(set) var mobileMessage = ""
+    @Published private(set) var mobilePeerIP = ""
+    @Published private(set) var mobileSource: MobileBridge.Mode?
+    @Published var allowVoiceInput = false {
+        didSet {
+            settings.allowVoiceInput = allowVoiceInput
+            mobile?.allowInput(allowVoiceInput)
+            if !allowVoiceInput && isDictating { resetPipeline() }
+        }
+    }
+    var isDictating: Bool { mobileSource == .dictation }
+    @Published private(set) var lastInputDetail = ""
+    private let voiceInput: VoiceInput
+    private var finishingInput = false
+    private var inputResult = "未识别到语音"
+    private enum StreamOwner {
+        case desktop
+        case phoneCaption
+        case phoneDictation
+        var isPhone: Bool { self != .desktop }
+    }
+
+    private struct DesktopSnapshot {
+        let segmenter: SpeechSegmenter
+        let draftLine: SubtitleEntry?
+        let draftID: Int?
+        let cachedMT: (id: Int, text: String, context: String, model: String, value: String)?
+        let cachedAPI: (id: Int, text: String, context: [String], model: String, endpoint: String, value: String)?
+    }
+
+    private var seqOwner: [Int: StreamOwner] = [:]
+    private var activeDesktopState: DesktopSnapshot?
+    private var lastDictatedText = ""
+    private var inputCounts = (inserted: 0, copied: 0, protected: 0, failed: 0)
+    private var mobile: MobileBridge?
+    private var mobileSeenExpiry: Task<Void, Never>?
+    @Published private(set) var mobileLine: SubtitleEntry?
+    private var mobileExpiry: Task<Void, Never>?
+
+    // Desktop and phone share the overlay bar, while phone audio stays out of Mac history/export.
+    var overlayLine: SubtitleEntry? {
+        if mobileOnline {
+            if isDictating { return mobileLine }
+            return settings.mobileDisplay.showsMac ? (mobileLine ?? draftLine ?? finalLine) : (draftLine ?? finalLine)
+        }
+        if let mobileLine, !isListening {
+            return (isDictating || settings.mobileDisplay.showsMac) ? mobileLine : nil
+        }
+        return draftLine ?? finalLine
+    }
+
+    func setMobileDisplay(_ destination: MobileDisplay) {
+        settings.mobileDisplay = destination
+        if mobileMode && !isDictating { settings.isOverlayVisible = destination.showsMac }
+    }
+
+    func setOverlayVisible(_ visible: Bool) {
+        if mobileMode && !isDictating && settings.mobileDisplay.showsPhone {
+            setMobileDisplay(visible ? .both : .phone)
+        } else {
+            settings.isOverlayVisible = visible
+        }
+    }
+
+    private func clearMobileLine() {
+        mobileExpiry?.cancel()
+        mobileExpiry = nil
+        mobileLine = nil
+    }
+
+    private func publishMobile(_ entry: SubtitleEntry, id: Int, sendToPhone: Bool = true) {
+        guard mobileOnline else { return }
+        if sendToPhone && settings.mobileDisplay.showsPhone { mobile?.send(entry, id: id) }
+        mobileLine = entry
+        mobileExpiry?.cancel()
+        mobileExpiry = Task { [weak self] in
+            // Match the Android overlay's draft and final durations.
+            do { try await Task.sleep(for: .milliseconds(entry.isFinal ? 6500 : 4000)) }
+            catch { return }
+            self?.mobileLine = nil
+        }
+    }
+
+    func refreshAddresses() {
+        mobileAddresses = MobileBridge.addresses
+        if !mobileAddresses.contains(mobileHost) { mobileHost = mobileAddresses.first ?? "" }
+    }
+
+    func autoStartMobileIfConfigured() {
+        guard settings.autoStartMobile, !mobileMode, !modelControlsLocked else { return }
+        refreshAddresses()
+        guard !mobileHost.isEmpty, settings.translationBackend != .openAICompatible else { return }
+        appendLog("启动时自动开启手机服务 (\(mobileHost))")
+        startMobile()
+    }
+
+    private func resetMobileSeenExpiry() {
+        mobileSeenExpiry?.cancel()
+        mobileSeenExpiry = Task { [weak self] in
+            // Expire after 10s (2x the phone's 5s foreground heartbeat).
+            do { try await Task.sleep(for: .milliseconds(10000)) }
+            catch { return }
+            guard let self, self.mobileMode, !self.mobileOnline else { return }
+            self.mobilePeerIP = ""
+            self.mobileMessage = "服务已开启，等待手机"
+        }
+    }
+
+    func startMobile(reset: Bool = false) {
+        guard !preparingModels, !starting, !demoRunning, !mobileMode, !mobileHost.isEmpty else { return }
+        guard settings.translationBackend != .openAICompatible else {
+            mobileMessage = "手机音频只在本机处理，请在「翻译与术语」选择本地翻译或仅转写。"
+            return
+        }
+        starting = true
+        mobileMode = true
+        warningMessage = nil
+        mobileMessage = "正在准备本地模型…"
+        if !isListening { status = .starting }
+        let token = session
+        Task { [self] in
+            defer { if token == session { starting = false } }
+            do {
+                try await prepareModels(requiredModels)
+                guard token == session, mobileMode else { return }
+                reloadModelIfNeeded()
+                reloadMTModelIfNeeded()
+                for _ in 0..<600 {
+                    guard token == session, mobileMode else { return }
+                    if modelsReady { break }
+                    if case .error(let message) = status { stopMobile(message); return }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                guard token == session, mobileMode else { return }
+                guard modelsReady else { stopMobile("模型加载超时"); return }
+                let server = MobileBridge()
+                mobile = server
+                server.onReady = { [weak self] qr in
+                    guard let self else { return }
+                    self.mobile?.allowInput(self.allowVoiceInput)
+                    self.pairingImage = qr
+                    self.mobileMessage = self.mobilePeerIP.isEmpty ? "服务已开启，等待手机" : "手机已连接（\(self.mobilePeerIP)）"
+                    self.starting = false
+                    if !self.isListening { self.status = .ready(self.currentLoadedModelId.map { self.shortModelName($0) } ?? "就绪") }
+                }
+                server.onSeen = { [weak self] peer in
+                    guard let self else { return }
+                    self.mobilePeerIP = peer
+                    if !self.mobileOnline {
+                        self.mobileMessage = peer.isEmpty ? "手机已连接 · 待开始" : "手机已连接（\(peer)）"
+                    }
+                    self.resetMobileSeenExpiry()
+                }
+                server.onConnection = { [weak self] source in
+                    guard let self else { return }
+                    let wasDictating = self.isDictating
+                    let connected = source != nil
+                    self.mobileOnline = connected
+                    self.mobileSource = source
+                    self.pcmChunkCounter = 0
+                    self.audioLevel = 0
+                    if connected {
+                        self.mobileSeenExpiry?.cancel()
+                        self.clearMobileLine()
+                        self.voiceInput.reset()
+                        self.finishingInput = false
+                        self.inputResult = "未识别到语音"
+                        self.inputCounts = (0, 0, 0, 0)
+                        self.lastDictatedText = ""
+                        self.lastInputDetail = ""
+                        if self.isListening {
+                            // Preserve desktop subtitles, context, timeline, and in-flight API calls while phone takes priority.
+                            if self.activeDesktopState == nil {
+                                self.activeDesktopState = DesktopSnapshot(
+                                    segmenter: self.segmenter,
+                                    draftLine: self.draftLine,
+                                    draftID: self.draftID,
+                                    cachedMT: self.cachedMT,
+                                    cachedAPI: self.cachedAPI
+                                )
+                            }
+                            self.detector?.stop()
+                            self.detector = nil
+                            self.detectorFailed = false
+                            self.segmenter = SpeechSegmenter()
+                            self.draftLine = nil
+                            self.draftID = nil
+                            self.isSpeechActive = false
+                        } else {
+                            self.resetPipeline(clearMobile: true)
+                        }
+                    } else if let saved = self.activeDesktopState {
+                        // Seamlessly resume desktop listening right where it paused.
+                        self.detector?.stop()
+                        self.detector = nil
+                        self.detectorFailed = false
+                        self.segmenter = saved.segmenter
+                        self.draftLine = saved.draftLine
+                        self.draftID = saved.draftID
+                        self.cachedMT = saved.cachedMT
+                        self.cachedAPI = saved.cachedAPI
+                        self.activeDesktopState = nil
+                        self.finishingInput = false
+                        self.isSpeechActive = self.segmenter.active
+                        if !wasDictating { self.clearMobileLine() }
+                    } else {
+                        self.resetPipeline(clearMobile: !wasDictating)
+                    }
+                    switch source {
+                    case .dictation:
+                        self.mobileMessage = "已连接 · 语音输入中"
+                    case .mic:
+                        self.mobileMessage = "已连接 · 麦克风"
+                    case .system:
+                        self.mobileMessage = "已连接 · 实时翻译中"
+                    case nil:
+                        self.mobileMessage = self.mobilePeerIP.isEmpty ? "服务已开启，等待手机" : "手机已连接（\(self.mobilePeerIP)）"
+                        if !self.mobilePeerIP.isEmpty { self.resetMobileSeenExpiry() }
+                    }
+                    if connected {
+                        self.status = .running
+                        self.startDetector()
+                    } else if self.isListening {
+                        self.status = .running
+                        self.startDetector()
+                    } else {
+                        self.status = .ready(self.currentLoadedModelId.map { self.shortModelName($0) } ?? "就绪")
+                    }
+                }
+                server.onFinish = { [weak self] in self?.finishVoiceInput() }
+                server.onAudio = { [weak self] frame in
+                    guard let self, self.mobileOnline, !self.finishingInput,
+                          !self.isDictating || self.allowVoiceInput else { return }
+                    if self.pcmChunkCounter % 4 == 0 { self.audioLevel = min(1, frame.rms * 10) }
+                    self.handleIncomingPCM(frame, fromPhone: true)
+                }
+                server.onFailure = { [weak self] message in self?.stopMobile(message) }
+                try server.start(settings: settings, host: mobileHost, reset: reset, allowInput: allowVoiceInput)
+            } catch {
+                if token == session { stopMobile(error.localizedDescription) }
+            }
+        }
+    }
+
+    func stopMobile(_ message: String = "") {
+        guard mobileMode else { return }
+        if !isListening { cancelDownload() }
+        mobileSeenExpiry?.cancel()
+        mobileSeenExpiry = nil
+        mobile?.stop()
+        mobile = nil
+        pairingImage = nil
+        let wasOnline = mobileOnline
+        mobileMode = false
+        mobileOnline = false
+        mobilePeerIP = ""
+        mobileSource = nil
+        mobileMessage = message
+        if wasOnline {
+            if let saved = activeDesktopState, isListening {
+                detector?.stop()
+                detector = nil
+                detectorFailed = false
+                segmenter = saved.segmenter
+                draftLine = saved.draftLine
+                draftID = saved.draftID
+                cachedMT = saved.cachedMT
+                cachedAPI = saved.cachedAPI
+                activeDesktopState = nil
+                finishingInput = false
+                isSpeechActive = segmenter.active
+                clearMobileLine()
+                startDetector()
+            } else {
+                resetPipeline()
+                audioLevel = 0
+                if isListening { startDetector() }
+            }
+        } else {
+            clearMobileLine()
+        }
+        if !isListening {
+            starting = false
+            if !message.isEmpty { status = .error(message) }
+            else if let loaded = currentLoadedModelId { status = .ready(shortModelName(loaded)) }
+            else { status = .idle }
+        }
+    }
+
+    func toggleListening() {
+        if isListening {
+            stopListening()
+        } else {
+            Task { await startListening() }
+        }
+    }
+
+    func startListening() async {
+        guard !modelControlsLocked else { return }
+        starting = true
+        if !mobileOnline { resetPipeline() }
+        let token = session
+        defer { if token == session { starting = false } }
+        warningMessage = nil
+        status = .starting
+        pcmChunkCounter = 0
+        appendLog("开始实时监听 (source=\(settings.audioSource.rawValue), model=\(settings.selectedModel.shortName), translate=\(settings.translationBackend.rawValue))")
+
+        do {
+            try await prepareModels(requiredModels)
+            guard token == session else { return }
+            status = .starting
+            try ensureBridgeReady()
+            guard let bridge = asrBridge else { return }
+
+            let modelId = settings.selectedModel.rawValue
+            if currentLoadedModelId != modelId {
+                try bridge.loadModel(modelId)
+            }
+            if settings.translationBackend == .localHyMT {
+                let mtId = settings.selectedMTModel.rawValue
+                if currentLoadedMTModelId != mtId {
+                    try bridge.loadMTModel(mtId)
+                }
+            }
+
+            try await audioService.start(source: settings.audioSource)
+            guard token == session else { return }
+            isListening = true
+            startDetector()
+            settings.isOverlayVisible = true
+            appendLog("音频采集已启动，正在等待系统音频帧…")
+            if case .loadingModel = status {
+                // Keep loading indicator visible until loaded arrives
+            } else {
+                status = .running
+            }
+
+            // Watchdog: warn clearly if zero audio frames arrive within 3 seconds
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard let self, self.session == token, self.isListening, self.pcmChunkCounter == 0 else { return }
+                let msg = "未收到音频帧（请确认正在播放声音且系统已授予 SubPulse 录屏与系统录音权限）"
+                self.appendLog("警告: \(msg)")
+                if self.warningMessage == nil {
+                    self.warningMessage = msg
+                }
+            }
+        } catch {
+            guard token == session else { return }
+            if error is CancellationError { status = .idle; return }
+            appendLog("启动监听失败: \(error.localizedDescription)")
+            status = .error(error.localizedDescription)
+            warningMessage = error.localizedDescription
+            isListening = false
+        }
+    }
+
+    func stopListening() {
+        audioService.stop()
+        if !mobileOnline {
+            drainDetector()
+            if let tail = segmenter.flush() { enqueue(tail) }
+            cancelDraft()
+            isSpeechActive = false
+            draftLine = nil
+        }
+        isListening = false
+        if mobileOnline {
+            status = .running
+        } else if let loaded = currentLoadedModelId {
+            status = .ready(shortModelName(loaded))
+        } else {
+            status = .idle
+        }
+    }
+
+    func reloadModelIfNeeded() {
+        let modelId = settings.selectedModel.rawValue
+        guard currentLoadedModelId != modelId else { return }
+        do {
+            try ensureBridgeReady()
+            try asrBridge?.loadModel(modelId)
+        } catch {
+            status = .error(error.localizedDescription)
+            warningMessage = error.localizedDescription
+        }
+    }
+
+    func changeTranslationBackend() {
+        if !starting { resetPipeline() }
+        if isListening { reloadMTModelIfNeeded() }
+    }
+
+    func reloadMTModelIfNeeded() {
+        guard settings.translationBackend == .localHyMT else { return }
+        let mtId = settings.selectedMTModel.rawValue
+        guard currentLoadedMTModelId != mtId else { return }
+        do {
+            try ensureBridgeReady()
+            try asrBridge?.loadMTModel(mtId)
+        } catch {
+            status = .error(error.localizedDescription)
+            warningMessage = error.localizedDescription
+        }
+    }
+
+    func switchAudioSource(_ source: AudioSourceOption) {
+        guard !mobileOnline else { return }
+        settings.audioSource = source
+        guard isListening || starting else { return }
+        audioService.stop()
+        isListening = false
+        starting = false
+        resetPipeline()
+        Task { await startListening() }
+    }
+
+    func shutdown() {
+        stopMobile()
+        cancelDownload()
+        resetPipeline()
+        audioService.stop()
+        asrBridge?.stop()
+        asrBridge = nil
+    }
+
+    func clearHistory() {
+        if !starting && !mobileOnline { resetPipeline() }
+        history.removeAll()
+        timelineBase = 0
+        finalLine = nil
+        draftLine = nil
+    }
+
+    func runDemoTest() {
+        guard !modelControlsLocked, !queue.hasFinal, apiTasks.isEmpty else {
+            warningMessage = "请在监听和翻译结束后运行演示"
+            return
+        }
+        resetPipeline()
+        warningMessage = nil
+        demoRunning = true
+        let token = session
+        Task {
+            defer { if session == token { demoRunning = false } }
+            do {
+                try await prepareModels(requiredModels)
+                guard session == token else { return }
+                try ensureBridgeReady()
+                reloadModelIfNeeded()
+                reloadMTModelIfNeeded()
+                settings.isOverlayVisible = true
+                let pcm = try await Task.detached { try Self.demoPCM() }.value
+                for _ in 0..<180 {
+                    guard token == session else { return }
+                    if modelsReady {
+                        enqueue(SpeechSegment(id: 1, start: 0, samples: pcm, isFinal: true))
+                        return
+                    }
+                    try await Task.sleep(for: .milliseconds(500))
+                }
+                if token == session { warningMessage = "演示等待模型加载超时" }
+            } catch {
+                if token == session { warningMessage = "演示测试失败：\(error.localizedDescription)" }
+            }
+        }
+    }
+
+    nonisolated static func demoPCM() throws -> [Float] {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let say = Process()
+        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        say.arguments = ["-v", "Samantha", "-o", url.path, "--file-format=WAVE", "--data-format=LEI16@16000",
+                         "I think the real-time translation product we are building today is super useful for watching live streams."]
+        try say.run()
+        say.waitUntilExit()
+        guard say.terminationStatus == 0 else { throw CocoaError(.fileReadUnknown) }
+        let file = try AVAudioFile(forReading: url)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))
+        else { throw CocoaError(.fileReadCorruptFile) }
+        try file.read(into: buffer)
+        guard let data = buffer.floatChannelData?[0], buffer.frameLength > 0 else { throw CocoaError(.fileReadCorruptFile) }
+        return Array(UnsafeBufferPointer(start: data, count: Int(buffer.frameLength)))
+    }
+
+    func exportSRT() -> String {
+        var lines: [String] = []
+        for (idx, item) in history.enumerated() {
+            lines.append("\(idx + 1)")
+            lines.append("\(item.srtTimestamp(item.startOffsetSec)) --> \(item.srtTimestamp(item.endOffsetSec))")
+            if !item.originalText.isEmpty && item.originalText != item.translatedText {
+                lines.append(item.originalText)
+            }
+            lines.append(item.translatedText)
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func exportMarkdown() -> String {
+        var lines: [String] = ["# SubPulse 字幕记录", ""]
+        for item in history {
+            lines.append("- **[\(item.formattedTime)]** \(item.translatedText)")
+            if !item.originalText.isEmpty && item.originalText != item.translatedText {
+                lines.append("  > \(item.originalText)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Private Bridge Setup
+
+    private func ensureBridgeReady() throws {
+        if let bridge = asrBridge {
+            try bridge.startIfNeeded()
+            return
+        }
+
+        let bridge = ASRBridge(
+            pythonURL: settings.pythonExecutableURL,
+            workerURL: settings.workerScriptURL
+        )
+
+        bridge.onCache = { [weak self] items, error in
+            if let items { self?.cacheItems = items }
+            self?.cacheError = error
+            self?.cacheBusy = false
+        }
+
+        bridge.onReady = { [weak self] in
+            self?.appendLog("ASR 进程已就绪")
+        }
+
+        bridge.onLoading = { [weak self] _, _, msg in
+            self?.loadingMessage = msg
+            self?.status = .loadingModel(msg)
+            self?.appendLog(msg)
+        }
+
+        bridge.onLoaded = { [weak self] kind, modelId, elapsed in
+            guard let self else { return }
+            self.loadingMessage = nil
+            if !self.cacheItems.isEmpty { self.refreshCache() }
+            if kind == "mt" {
+                self.currentLoadedMTModelId = modelId
+                self.appendLog("翻译模型加载完成：\(modelId)（\(String(format: "%.1f", elapsed))s）")
+            } else {
+                self.currentLoadedModelId = modelId
+                self.appendLog("语音模型加载完成：\(modelId)（\(String(format: "%.1f", elapsed))s）")
+            }
+
+            if kind == "mt" && self.currentLoadedModelId == nil && !self.isListening {
+                self.status = .ready(self.settings.selectedMTModel.shortName)
+            } else if self.modelsReady {
+                if self.isListening {
+                    self.status = .running
+                } else if let m = self.currentLoadedModelId {
+                    self.status = .ready(self.shortModelName(m))
+                }
+            }
+        }
+
+        bridge.onResult = { [weak self] output in
+            guard let self else { return }
+            self.handleASRResult(output)
+        }
+
+        bridge.onTranslation = { [weak self] seq, text, ms in
+            self?.finishTranslation(seq, text, ms)
+        }
+        bridge.onError = { [weak self] seq, msg in
+            guard let self else { return }
+            if let seq {
+                guard let active = self.queue.active, active.seq == seq else { return }
+                if active.segment.isFinal && self.draftID == active.segment.id { self.cancelDraft() }
+                if self.translating != nil {
+                    self.finishTranslation(seq, "", 0, warning: msg)
+                } else {
+                    self.finishRequest(seq)
+                }
+            }
+            if seq == nil {
+                self.loadingMessage = nil
+                self.status = .error(msg)
+                if self.cacheBusy { self.cacheBusy = false; self.cacheError = msg }
+            }
+            self.appendLog("引擎错误: \(msg)")
+            self.warningMessage = msg
+        }
+
+        bridge.onLog = { [weak self] line in
+            self?.appendLog(line)
+        }
+
+        bridge.onTerminated = { [weak self] code in
+            guard let self else { return }
+            self.appendLog("本地引擎已退出 (code \(code))")
+            self.loadingMessage = nil
+            if self.cacheBusy { self.cacheError = "引擎已退出"; self.cacheBusy = false }
+            if self.mobileMode { self.stopMobile("本地推理引擎已退出") }
+            self.currentLoadedModelId = nil
+            self.currentLoadedMTModelId = nil
+            self.resetPipeline()
+            if self.isListening || self.starting {
+                self.starting = false
+                self.status = .error("ASR 引擎意外退出 (code \(code))")
+                self.isListening = false
+                self.audioService.stop()
+            } else if case .loadingModel = self.status {
+                self.status = .idle
+            }
+        }
+
+        self.asrBridge = bridge
+        try bridge.startIfNeeded()
+    }
+
+    private var pcmChunkCounter = 0
+
+    private var modelsReady: Bool {
+        currentLoadedModelId == settings.selectedModel.rawValue &&
+        (settings.translationBackend != .localHyMT || currentLoadedMTModelId == settings.selectedMTModel.rawValue)
+    }
+
+    private func resetPipeline(clearMobile: Bool = true) {
+        if clearMobile { clearMobileLine() }
+        voiceInput.reset()
+        finishingInput = false
+        inputResult = "未识别到语音"
+        inputCounts = (0, 0, 0, 0)
+        lastDictatedText = ""
+        lastInputDetail = ""
+        activeDesktopState = nil
+        seqOwner.removeAll()
+        detectorFailed = false
+        detector?.stop()
+        detector = nil
+        session += 1
+        if !mobileOnline { timelineBase = max(timelineBase + segmenter.time, history.last?.endOffsetSec ?? 0) }
+        segmenter = SpeechSegmenter()
+        queue = SpeechQueue()
+        translating = nil
+        cachedMT = nil
+        cachedAPI = nil
+        draftCost = 0
+        demoRunning = false
+        isSpeechActive = false
+        cancelDraft()
+        for task in apiTasks.values { task.cancel() }
+        apiTasks.removeAll()
+    }
+
+    private func cancelDraft() {
+        apiTasks.removeValue(forKey: latestDraft)?.cancel()
+        latestDraft = 0
+        draftLine = nil
+        draftID = nil
+    }
+
+    private func handleIncomingPCM(_ frame: AudioFrame, fromPhone: Bool = false) {
+        if fromPhone {
+            guard mobileOnline else { return }
+        } else {
+            guard isListening, !mobileOnline else { return }
+        }
+        pcmChunkCounter += 1
+        if pcmChunkCounter == 1 { appendLog("已收到首帧音频 PCM (\(frame.samples.count) samples)") }
+        guard currentLoadedModelId != nil else { segmenter.skip(frame.samples.count); return }
+        if settings.smartVAD && detector == nil && !detectorFailed { startDetector() }
+        if !settings.smartVAD { drainDetector() }
+        if let detector { detector.push(frame.samples) }
+        else { processAudio(frame, probability: nil) }
+    }
+
+    private var detectorFailed = false
+
+    private func startDetector() {
+        guard settings.smartVAD, detector == nil else { return }
+        let vad = VoiceDetector()
+        detector = vad
+        vad.onFrame = { [weak self] frame, probability in self?.processAudio(frame, probability: probability) }
+        vad.onFailure = { [weak self] in
+            self?.detectorFailed = true
+            self?.drainDetector()
+            self?.appendLog("Silero VAD 不可用，已回退音量检测。请运行 scripts/setup_engine.sh")
+        }
+        do {
+            try vad.start(python: settings.pythonExecutableURL,
+                          script: settings.workerScriptURL.deletingLastPathComponent().appendingPathComponent("vad_worker.py"))
+            appendLog("已启动 Silero VAD")
+        } catch { vad.onFailure?() }
+    }
+
+    private func drainDetector() {
+        guard let vad = detector else { return }
+        detector = nil
+        let tail = vad.stop()
+        for i in stride(from: 0, to: tail.count, by: 512) {
+            processAudio(AudioFrame(Array(tail[i..<min(tail.count, i + 512)])), probability: nil)
+        }
+    }
+
+    private func processAudio(_ frame: AudioFrame, probability: Double?) {
+        let mode = settings.latencyMode
+        // Show live dictation previews in the Mac overlay, still throttling against serial model cost.
+        let interval = queue.hasFinal ? Double.infinity : max(mode.draftRefreshIntervalSec, draftCost * 1.25)
+        if let segment = segmenter.push(frame, mode: mode, draftInterval: interval, probability: probability) {
+            enqueue(segment)
+        }
+        if isSpeechActive != segmenter.active { isSpeechActive = segmenter.active }
+    }
+
+    private func enqueue(_ segment: SpeechSegment) {
+        if segment.isFinal {
+            apiTasks.removeValue(forKey: latestDraft)?.cancel()
+            latestDraft = 0
+        }
+        queue.offer(segment)
+        pump()
+    }
+
+    private func pump() {
+        guard let bridge = asrBridge, let segment = queue.take(seq: sequence + 1) else { return }
+        sequence += 1
+        let owner: StreamOwner = mobileOnline ? (isDictating ? .phoneDictation : .phoneCaption) : .desktop
+        seqOwner[sequence] = owner
+        if !segment.isFinal {
+            apiTasks.removeValue(forKey: latestDraft)?.cancel()
+            latestDraft = sequence
+        }
+        bridge.transcribe(pcm: segment.samples, seq: sequence, utteranceId: segment.id,
+                          isFinal: segment.isFinal, language: owner == .phoneDictation ? nil : settings.sourceLanguage.asrName,
+                          context: [Glossary(settings.glossary).prompt, owner.isPhone ? "" : String(history.last?.originalText.suffix(120) ?? "")]
+                            .filter { !$0.isEmpty }.joined(separator: " "))
+    }
+
+    private func finishRequest(_ seq: Int) {
+        guard queue.finish(seq) else { return }
+        seqOwner.removeValue(forKey: seq)
+        translating = nil
+        pump()
+        acknowledgeInputIfReady()
+    }
+
+    private func finishVoiceInput() {
+        guard isDictating, allowVoiceInput, !finishingInput else { return }
+        finishingInput = true
+        drainDetector()
+        // Allow short single-word dictation commands (e.g. "好", "OK") down to 0.2s.
+        if let tail = segmenter.flush(minSamples: 3200) { enqueue(tail) }
+        isSpeechActive = false
+        acknowledgeInputIfReady()
+    }
+
+    private func dictationSummary() -> String {
+        let total = inputCounts.inserted + inputCounts.copied + inputCounts.protected + inputCounts.failed
+        guard total > 0 else { return "未识别到语音" }
+        var parts: [String] = []
+        if inputCounts.inserted > 0 {
+            parts.append(inputCounts.inserted == 1 && total == 1 ? VoiceInput.Result.inserted.rawValue : "已输入 \(inputCounts.inserted) 句")
+        }
+        if inputCounts.copied > 0 {
+            parts.append(inputCounts.copied == 1 && total == 1 ? VoiceInput.Result.copied.rawValue : "\(inputCounts.copied) 句已复制到 Mac 剪贴板")
+        }
+        if inputCounts.protected > 0 {
+            parts.append(inputCounts.protected == 1 && total == 1 ? VoiceInput.Result.protected.rawValue : "跳过 \(inputCounts.protected) 处密码框")
+        }
+        if inputCounts.failed > 0 {
+            parts.append(inputCounts.failed == 1 && total == 1 ? VoiceInput.Result.failed.rawValue : "\(inputCounts.failed) 句写入剪贴板失败")
+        }
+        return parts.joined(separator: "，")
+    }
+
+    private func acknowledgeInputIfReady() {
+        guard finishingInput, !queue.hasFinal, queue.active == nil else { return }
+        finishingInput = false
+        let summary = dictationSummary()
+        inputResult = summary
+        mobileMessage = summary
+        mobile?.inputStatus(summary, text: lastDictatedText.isEmpty ? nil : lastDictatedText, done: true)
+    }
+
+    private func relevant(_ output: ASRTranscriptionOutput) -> Bool {
+        let owner = seqOwner[output.seq] ?? .desktop
+        if output.isFinal { return true }
+        let activeStream = owner.isPhone ? mobileOnline : (isListening && !mobileOnline)
+        return activeStream && segmenter.active && output.utteranceId == segmenter.id &&
+            latestDraft == output.seq && !queue.hasFinal
+    }
+
+    private func handleASRResult(_ output: ASRTranscriptionOutput) {
+        guard let active = queue.active, active.seq == output.seq else { return }
+        let owner = seqOwner[output.seq] ?? (mobileOnline ? (isDictating ? .phoneDictation : .phoneCaption) : .desktop)
+        let text = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard relevant(output), !text.isEmpty else {
+            if output.isFinal && draftID == output.utteranceId && !owner.isPhone { cancelDraft() }
+            finishRequest(output.seq)
+            return
+        }
+        if !output.isFinal && (!owner.isPhone || mobileOnline) {
+            segmenter.updateHint(id: output.utteranceId, text: text, end: active.segment.end)
+        }
+        lastLatencyMs = output.elapsedMs
+        if output.audioSec > 0.1 { lastRTF = Double(output.elapsedMs) / 1000 / output.audioSec }
+        if owner == .phoneDictation {
+            defer { finishRequest(output.seq) }
+            guard mobileOnline, allowVoiceInput else { return }
+            let preview = SubtitleEntry(
+                id: UUID(), timestamp: Date(),
+                startOffsetSec: timelineBase + active.segment.start,
+                endOffsetSec: timelineBase + active.segment.end,
+                originalText: text, translatedText: text,
+                detectedLanguage: output.language, isFinal: output.isFinal,
+                latencyMs: output.elapsedMs
+            )
+            if !output.isFinal {
+                draftCost = 0.5 * draftCost + 0.5 * Double(output.elapsedMs) / 1000
+                publishMobile(preview, id: output.utteranceId, sendToPhone: false)
+                return
+            }
+            publishMobile(preview, id: output.utteranceId, sendToPhone: false)
+            guard let result = voiceInput.commit(text, id: output.utteranceId) else { return }
+            switch result {
+            case .inserted: inputCounts.inserted += 1
+            case .copied: inputCounts.copied += 1
+            case .protected: inputCounts.protected += 1
+            case .failed: inputCounts.failed += 1
+            }
+            if let diagnostic = voiceInput.lastDiagnostic {
+                lastInputDetail = Self.inputDetailMessage(diagnostic)
+                appendLog(diagnostic.logSummary)
+            }
+            if lastDictatedText.isEmpty {
+                lastDictatedText = String(text.prefix(180))
+            } else {
+                let sep = VoiceInput.separator(lastDictatedText.last, text.first)
+                lastDictatedText = String((lastDictatedText + sep + text).suffix(180))
+            }
+            inputResult = result.rawValue
+            mobileMessage = result.rawValue
+            mobile?.inputStatus(result.rawValue, text: text)
+            return
+        }
+        if output.isFinal && !owner.isPhone { appendLog("识别[\(output.language)](\(output.elapsedMs)ms): \(text)") }
+        let context = owner.isPhone ? [] : history.suffix(2).map(\.originalText)
+        let backend = settings.translationBackend
+        if backend == .localHyMT, let model = currentLoadedMTModelId {
+            translating = output
+            let hint = context.joined(separator: " ")
+            if let cachedMT, cachedMT.id == output.utteranceId, cachedMT.text == text,
+               cachedMT.model == model, cachedMT.context == hint {
+                finishTranslation(output.seq, cachedMT.value, 0)
+            } else {
+                asrBridge?.translate(seq: output.seq, text: text, context: hint)
+            }
+            return
+        }
+        if !owner.isPhone && backend == .openAICompatible && settings.sourceLanguage != .chinese && !text.isMostlyChinese {
+            let model = settings.apiModel
+            let endpoint = settings.apiBaseURL
+            if let cachedAPI, cachedAPI.id == output.utteranceId, cachedAPI.text == text,
+               cachedAPI.context == context, cachedAPI.model == model, cachedAPI.endpoint == endpoint {
+                publish(output, active.segment, cachedAPI.value, 0, nil, owner: owner)
+                finishRequest(output.seq)
+                return
+            }
+            let token = session
+            let started = ProcessInfo.processInfo.systemUptime
+            apiTasks[output.seq] = Task { [weak self] in
+                guard let self else { return }
+                defer { self.apiTasks[output.seq] = nil }
+                guard !Task.isCancelled, self.settings.translationBackend == backend else { return }
+                let (value, warning) = await self.translationService.translateWithOpenAICompatible(
+                    text: text, previousContext: context, settings: self.settings)
+                guard !Task.isCancelled, token == self.session, self.settings.translationBackend == backend,
+                      output.isFinal || self.relevant(output) else { return }
+                if warning == nil, !value.isEmpty {
+                    self.cachedAPI = (output.utteranceId, text, context, model, endpoint, value)
+                }
+                let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                self.publish(output, active.segment, value, ms, warning, owner: owner)
+            }
+        } else {
+            publish(output, active.segment, text, 0, backend == .localHyMT ? "本地翻译模型尚未就绪" : nil, owner: owner)
+        }
+        finishRequest(output.seq)
+    }
+
+    private func finishTranslation(_ seq: Int, _ value: String, _ ms: Int, warning: String? = nil) {
+        guard let active = queue.active, active.seq == seq, let output = translating else { return }
+        let owner = seqOwner[seq] ?? (mobileOnline ? .phoneCaption : .desktop)
+        defer { finishRequest(seq) }
+        if !value.isEmpty, let model = currentLoadedMTModelId {
+            cachedMT = (output.utteranceId, output.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                        owner.isPhone ? "" : history.suffix(2).map(\.originalText).joined(separator: " "), model, value)
+        }
+        if relevant(output) { publish(output, active.segment, value, ms, warning, owner: owner) }
+    }
+
+    private func publish(_ output: ASRTranscriptionOutput, _ segment: SpeechSegment,
+                         _ translation: String, _ ms: Int, _ warning: String?, owner: StreamOwner = .desktop) {
+        let display = translation.isEmpty || settings.translationBackend == .transcriptionOnly
+            ? output.text : Glossary(settings.glossary).apply(translation)
+        let entry = SubtitleEntry(id: UUID(), timestamp: Date(), startOffsetSec: timelineBase + segment.start,
+                                  endOffsetSec: timelineBase + segment.end, originalText: output.text,
+                                  translatedText: display, detectedLanguage: output.language,
+                                  isFinal: output.isFinal, latencyMs: output.elapsedMs + ms)
+        if owner.isPhone {
+            if !entry.isFinal { draftCost = 0.5 * draftCost + 0.5 * Double(entry.latencyMs) / 1000 }
+            publishMobile(entry, id: segment.id)
+            lastMTLatencyMs = ms
+            return
+        }
+        if output.isFinal {
+            if draftID == segment.id { draftLine = nil; draftID = nil }
+            appendLog("译文(\(ms)ms): \(display)")
+            // API requests may finish in reverse order. Preserve the audio timeline.
+            guard history.record(entry) else { return }
+            finalLine = entry
+        } else {
+            draftCost = 0.5 * draftCost + 0.5 * Double(entry.latencyMs) / 1000
+            if draftID == segment.id, let old = draftLine,
+               old.translatedText.hasPrefix(display), display.count < old.translatedText.count { return }
+            draftID = segment.id
+            if draftLine?.translatedText != display || draftLine?.originalText != output.text { draftLine = entry }
+        }
+        lastMTLatencyMs = ms
+        warningMessage = warning
+    }
+
+    #if PIPELINE_TESTS
+    // Exercise the live path without opening a microphone or screen capture session.
+    func replay(_ samples: [Float]) async throws {
+        precondition(modelsReady && !isListening)
+        resetPipeline()
+        isListening = true
+        for offset in stride(from: 0, to: samples.count, by: 320) {
+            handleIncomingPCM(AudioFrame(Array(samples[offset..<min(offset + 320, samples.count)])))
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        stopListening()
+    }
+    #endif
+
+    private static func inputDetailMessage(_ diagnostic: VoiceInput.Diagnostic) -> String {
+        switch diagnostic.reason {
+        case "ax_not_trusted":
+            return "未获得辅助功能权限，已复制到剪贴板（重编或更新应用后请在系统设置重新勾选 SubPulse）"
+        case "no_focused_element", "not_editable", "control_disabled":
+            return "当前光标不在输入框内，已复制到剪贴板，可按 ⌘V 粘贴"
+        case "secure_field":
+            return "检测到密码框，已跳过输入与复制"
+        case "insert_failed":
+            return "无法向当前控件写入，已复制到剪贴板"
+        default:
+            return diagnostic.result == .inserted ? "已直接输入到光标所在输入框" : ""
+        }
+    }
+
+    private func shortModelName(_ full: String) -> String {
+        ASRModelOption(rawValue: full)?.shortName ?? full.components(separatedBy: "/").last ?? full
+    }
+
+    func logMessage(_ line: String) {
+        appendLog(line)
+    }
+
+    private func appendLog(_ line: String) {
+        let formatted = "[\(timestampString())] \(line)"
+        statusLogLines.append(formatted)
+        if statusLogLines.count > 60 {
+            statusLogLines.removeFirst(statusLogLines.count - 60)
+        }
+        logQueue.async { Self.writeLog(formatted) }
+    }
+
+    nonisolated private static func writeLog(_ formatted: String) {
+        let logURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/SubPulse.log")
+        let data = (formatted + "\n").data(using: .utf8) ?? Data()
+        if FileManager.default.fileExists(atPath: logURL.path),
+           let handle = try? FileHandle(forWritingTo: logURL) {
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+            try? handle.close()
+        } else {
+            try? FileManager.default.createDirectory(
+                at: logURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try? data.write(to: logURL)
+        }
+    }
+
+    private func timestampString() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f.string(from: Date())
+    }
+}
