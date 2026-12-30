@@ -42,6 +42,9 @@ mkdir -p "$MACOS" "$RESOURCES"
 
 cp "$BUILD_DIR/$APP_NAME" "$MACOS/$APP_NAME"
 chmod +x "$MACOS/$APP_NAME"
+if [[ -f "$ROOT_DIR/assets/AppIcon.icns" ]]; then
+  cp "$ROOT_DIR/assets/AppIcon.icns" "$RESOURCES/AppIcon.icns"
+fi
 
 cat > "$CONTENTS/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -60,6 +63,8 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
     <string>SubPulse</string>
     <key>CFBundleDisplayName</key>
     <string>SubPulse</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
