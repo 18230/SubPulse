@@ -97,6 +97,80 @@ def is_mostly_chinese(text: str) -> bool:
     return (cjk / len(chars)) >= 0.50
 
 
+TARGET_TO_SOURCE_MAP = {
+    "简体中文": "chinese",
+    "繁体中文": None,
+    "英语": "english",
+    "日语": "japanese",
+    "韩语": "korean",
+    "法语": "french",
+    "德语": "german",
+    "西班牙语": "spanish",
+    "葡萄牙语": "portuguese",
+    "俄语": "russian",
+    "意大利语": "italian",
+    "阿拉伯语": "arabic",
+    "土耳其语": "turkish",
+    "泰语": "thai",
+    "越南语": "vietnamese",
+    "马来语": "malay",
+    "印尼语": "indonesian",
+    "菲律宾语": "filipino",
+    "印地语": "hindi",
+    "波兰语": "polish",
+    "捷克语": "czech",
+    "荷兰语": "dutch",
+    "乌克兰语": "ukrainian",
+    "波斯语": "persian",
+    "希伯来语": "hebrew",
+    "高棉语": "khmer",
+    "缅甸语": "burmese",
+    "孟加拉语": "bengali",
+    "泰米尔语": "tamil",
+    "泰卢固语": "telugu",
+    "马拉地语": "marathi",
+    "乌尔都语": "urdu",
+    "古吉拉特语": "gujarati",
+    "粤语": "cantonese",
+}
+
+
+def canonical_source_language(lang: Optional[str]) -> Optional[str]:
+    key = (lang or "").strip().lower()
+    if not key or key == "auto":
+        return None
+    if key in ("zh", "zh-cn", "zh-hans", "chinese", "mandarin", "中文", "简体中文"):
+        return "chinese"
+    if key in ("yue", "cantonese", "粤语", "粵語"):
+        return "cantonese"
+    if key in ("en", "english", "英语"):
+        return "english"
+    if key in ("ja", "jp", "japanese", "日语"):
+        return "japanese"
+    if key in ("ko", "kr", "korean", "韩语"):
+        return "korean"
+    if key in ("tl", "fil", "filipino", "tagalog", "菲律宾语"):
+        return "filipino"
+    if key in ("fa", "persian", "farsi", "波斯语"):
+        return "persian"
+    if key in ("he", "iw", "hebrew", "希伯来语"):
+        return "hebrew"
+    return key
+
+
+def should_skip_translation(text: str, source_lang: Optional[str], target_lang: str) -> bool:
+    target = (target_lang or "简体中文").strip()
+    if target not in TARGET_TO_SOURCE_MAP:
+        return False
+    target_canonical = TARGET_TO_SOURCE_MAP[target]
+    if target_canonical is None:
+        return False
+    src_canonical = canonical_source_language(source_lang)
+    if src_canonical is not None:
+        return src_canonical == target_canonical
+    return target == "简体中文" and is_mostly_chinese(text)
+
+
 class ASREngine:
     def __init__(self) -> None:
         self.session = None
@@ -264,11 +338,12 @@ class MTEngine:
         )
         return elapsed
 
-    def translate(self, text: str, context: str = "", target_lang: str = "简体中文") -> tuple[str, int]:
+    def translate(self, text: str, context: str = "", target_lang: str = "简体中文", source_lang: str = "") -> tuple[str, int]:
         cleaned = (text or "").strip()
         if not cleaned:
             return "", 0
-        if is_mostly_chinese(cleaned):
+        target = (target_lang or "简体中文").strip() or "简体中文"
+        if should_skip_translation(cleaned, source_lang, target):
             return cleaned, 0
         if self.model is None or self.tokenizer is None:
             raise RuntimeError("本地翻译模型尚未加载")
@@ -278,11 +353,11 @@ class MTEngine:
         use_context = bool(context and context.strip()) and ("7B" in (self.model_id or ""))
         if use_context:
             user_prompt = (
-                f"{context.strip()}\n参考上面的信息，把下面的文本翻译为{target_lang}，"
+                f"{context.strip()}\n参考上面的信息，把下面的文本翻译为{target}，"
                 f"注意不需要翻译上文，也不要额外解释：\n\n{cleaned}"
             )
         else:
-            user_prompt = f"将以下文本翻译为{target_lang}，注意只需要输出翻译后的结果，不要额外解释：\n\n{cleaned}"
+            user_prompt = f"将以下文本翻译为{target}，注意只需要输出翻译后的结果，不要额外解释：\n\n{cleaned}"
 
         if getattr(self.tokenizer, "chat_template", None):
             prompt = self.tokenizer.apply_chat_template(
@@ -346,7 +421,9 @@ def run_server() -> None:
             elif cmd == "translate":
                 text = req.get("text", "")
                 ctx = req.get("context", "")
-                translated, mt_ms = mt.translate(text, context=ctx)
+                target_lang = req.get("target_lang") or "简体中文"
+                source_lang = req.get("source_lang") or ""
+                translated, mt_ms = mt.translate(text, context=ctx, target_lang=target_lang, source_lang=source_lang)
                 emit({"event": "translated", "seq": seq, "text": text, "translated": translated, "mt_elapsed_ms": mt_ms})
             elif cmd == "transcribe":
                 b64 = req.get("pcm_b64", "")

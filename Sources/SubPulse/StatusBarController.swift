@@ -50,6 +50,13 @@ final class StatusBarController: NSObject {
             }
             .store(in: &cancellables)
 
+        settings.$targetLanguage
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.rebuildMenu()
+            }
+            .store(in: &cancellables)
+
         settings.$isOverlayVisible
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -113,6 +120,18 @@ final class StatusBarController: NSObject {
         modeRoot.submenu = modeMenu
         menu.addItem(modeRoot)
 
+        let langMenu = NSMenu()
+        for lang in TargetLanguageOption.quickMenuItems {
+            let item = NSMenuItem(title: lang.displayName, action: #selector(selectTargetLanguage(_:)), keyEquivalent: "")
+            item.representedObject = lang.rawValue
+            item.target = self
+            item.state = (settings.targetLanguage == lang) ? .on : .off
+            langMenu.addItem(item)
+        }
+        let langRoot = NSMenuItem(title: "目标语言：\(settings.targetLanguage.promptName)", action: nil, keyEquivalent: "")
+        langRoot.submenu = langMenu
+        menu.addItem(langRoot)
+
         let historyItem = NSMenuItem(title: "回看历史字幕 / 导出…", action: #selector(openHistory), keyEquivalent: "")
         historyItem.target = self
         menu.addItem(historyItem)
@@ -146,5 +165,11 @@ final class StatusBarController: NSObject {
         guard let raw = sender.representedObject as? String,
               let mode = LatencyMode(rawValue: raw) else { return }
         settings.latencyMode = mode
+    }
+
+    @objc private func selectTargetLanguage(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let lang = TargetLanguageOption(rawValue: raw) else { return }
+        settings.targetLanguage = lang
     }
 }

@@ -167,8 +167,8 @@ final class ASRBridge {
         send(payload, pcm: pcm)
     }
 
-    func translate(seq: Int, text: String, context: String) {
-        send(["cmd": "translate", "seq": seq, "text": text, "context": context])
+    func translate(seq: Int, text: String, context: String, targetLang: String = "简体中文", sourceLang: String = "") {
+        send(["cmd": "translate", "seq": seq, "text": text, "context": context, "target_lang": targetLang, "source_lang": sourceLang])
     }
 
     func stop() {

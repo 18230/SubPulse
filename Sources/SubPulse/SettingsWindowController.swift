@@ -285,6 +285,18 @@ struct SettingsView: View {
     private var translationTab: some View {
         Form {
             Section("翻译引擎") {
+                Picker("翻译目标语言", selection: $settings.targetLanguage) {
+                    ForEach(TargetLanguageOption.allCases) { opt in
+                        Text(opt.displayName).tag(opt)
+                    }
+                }
+                Text("全局生效：电脑视频字幕、手机视频字幕与手机语音输入统一翻译为此语言；识别语言与目标语言相同时自动跳过翻译。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Toggle("手机语音输入翻译为目标语言", isOn: $settings.translateVoiceInput)
+                    .help("开启后，手机语音输入的语言与目标语言不同时，会自动用本地模型翻译后再显示在悬浮框并输入光标处。")
+
                 Picker("翻译方式", selection: $settings.translationBackend) {
                     ForEach(TranslationBackend.allCases) { b in
                         Text(b.displayName).tag(b)

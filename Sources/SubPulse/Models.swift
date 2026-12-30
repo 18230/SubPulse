@@ -15,6 +15,217 @@ enum MobileDisplay: String, CaseIterable {
     var showsPhone: Bool { self != .mac }
 }
 
+enum TargetLanguageOption: String, CaseIterable, Identifiable, Codable {
+    case simplifiedChinese = "zh-Hans"
+    case traditionalChinese = "zh-Hant"
+    case english = "en"
+    case japanese = "ja"
+    case korean = "ko"
+    case french = "fr"
+    case german = "de"
+    case spanish = "es"
+    case portuguese = "pt"
+    case russian = "ru"
+    case italian = "it"
+    case arabic = "ar"
+    case turkish = "tr"
+    case thai = "th"
+    case vietnamese = "vi"
+    case malay = "ms"
+    case indonesian = "id"
+    case filipino = "tl"
+    case hindi = "hi"
+    case polish = "pl"
+    case czech = "cs"
+    case dutch = "nl"
+    case ukrainian = "uk"
+    case persian = "fa"
+    case hebrew = "he"
+    case khmer = "km"
+    case burmese = "my"
+    case bengali = "bn"
+    case tamil = "ta"
+    case telugu = "te"
+    case marathi = "mr"
+    case urdu = "ur"
+    case gujarati = "gu"
+    case cantonese = "yue"
+
+    var id: String { rawValue }
+
+    var promptName: String {
+        switch self {
+        case .simplifiedChinese: return "简体中文"
+        case .traditionalChinese: return "繁体中文"
+        case .english: return "英语"
+        case .japanese: return "日语"
+        case .korean: return "韩语"
+        case .french: return "法语"
+        case .german: return "德语"
+        case .spanish: return "西班牙语"
+        case .portuguese: return "葡萄牙语"
+        case .russian: return "俄语"
+        case .italian: return "意大利语"
+        case .arabic: return "阿拉伯语"
+        case .turkish: return "土耳其语"
+        case .thai: return "泰语"
+        case .vietnamese: return "越南语"
+        case .malay: return "马来语"
+        case .indonesian: return "印尼语"
+        case .filipino: return "菲律宾语"
+        case .hindi: return "印地语"
+        case .polish: return "波兰语"
+        case .czech: return "捷克语"
+        case .dutch: return "荷兰语"
+        case .ukrainian: return "乌克兰语"
+        case .persian: return "波斯语"
+        case .hebrew: return "希伯来语"
+        case .khmer: return "高棉语"
+        case .burmese: return "缅甸语"
+        case .bengali: return "孟加拉语"
+        case .tamil: return "泰米尔语"
+        case .telugu: return "泰卢固语"
+        case .marathi: return "马拉地语"
+        case .urdu: return "乌尔都语"
+        case .gujarati: return "古吉拉特语"
+        case .cantonese: return "粤语"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .simplifiedChinese: return "简体中文"
+        case .traditionalChinese: return "繁體中文"
+        case .english: return "英语 (English)"
+        case .japanese: return "日语 (日本語)"
+        case .korean: return "韩语 (한국어)"
+        case .french: return "法语 (Français)"
+        case .german: return "德语 (Deutsch)"
+        case .spanish: return "西班牙语 (Español)"
+        case .portuguese: return "葡萄牙语 (Português)"
+        case .russian: return "俄语 (Русский)"
+        case .italian: return "意大利语 (Italiano)"
+        case .arabic: return "阿拉伯语 (العربية)"
+        case .turkish: return "土耳其语 (Türkçe)"
+        case .thai: return "泰语 (ไทย)"
+        case .vietnamese: return "越南语 (Tiếng Việt)"
+        case .malay: return "马来语 (Bahasa Melayu)"
+        case .indonesian: return "印尼语 (Bahasa Indonesia)"
+        case .filipino: return "菲律宾语 (Filipino)"
+        case .hindi: return "印地语 (हिन्दी)"
+        case .polish: return "波兰语 (Polski)"
+        case .czech: return "捷克语 (Čeština)"
+        case .dutch: return "荷兰语 (Nederlands)"
+        case .ukrainian: return "乌克兰语 (Українська)"
+        case .persian: return "波斯语 (فارسی)"
+        case .hebrew: return "希伯来语 (עברית)"
+        case .khmer: return "高棉语 (ភាសាខ្មែរ)"
+        case .burmese: return "缅甸语 (မြန်မာ)"
+        case .bengali: return "孟加拉语 (বাংলা)"
+        case .tamil: return "泰米尔语 (தமிழ்)"
+        case .telugu: return "泰卢固语 (తెలుగు)"
+        case .marathi: return "马拉地语 (मराठी)"
+        case .urdu: return "乌尔都语 (اردو)"
+        case .gujarati: return "古吉拉特语 (ગુજરાતી)"
+        case .cantonese: return "粤语 (粵語)"
+        }
+    }
+
+    static let quickMenuItems: [TargetLanguageOption] = [
+        .simplifiedChinese, .traditionalChinese, .english, .japanese, .korean,
+        .french, .german, .spanish, .portuguese, .russian, .italian, .cantonese
+    ]
+
+    /// Canonical ASR language name for skip-translation matching (nil for Traditional Chinese so zh-Hans converts to zh-Hant).
+    var canonicalSourceName: String? {
+        switch self {
+        case .simplifiedChinese: return "chinese"
+        case .traditionalChinese: return nil
+        case .english: return "english"
+        case .japanese: return "japanese"
+        case .korean: return "korean"
+        case .french: return "french"
+        case .german: return "german"
+        case .spanish: return "spanish"
+        case .portuguese: return "portuguese"
+        case .russian: return "russian"
+        case .italian: return "italian"
+        case .arabic: return "arabic"
+        case .turkish: return "turkish"
+        case .thai: return "thai"
+        case .vietnamese: return "vietnamese"
+        case .malay: return "malay"
+        case .indonesian: return "indonesian"
+        case .filipino: return "filipino"
+        case .hindi: return "hindi"
+        case .polish: return "polish"
+        case .czech: return "czech"
+        case .dutch: return "dutch"
+        case .ukrainian: return "ukrainian"
+        case .persian: return "persian"
+        case .hebrew: return "hebrew"
+        case .khmer: return "khmer"
+        case .burmese: return "burmese"
+        case .bengali: return "bengali"
+        case .tamil: return "tamil"
+        case .telugu: return "telugu"
+        case .marathi: return "marathi"
+        case .urdu: return "urdu"
+        case .gujarati: return "gujarati"
+        case .cantonese: return "cantonese"
+        }
+    }
+
+    static func canonicalLanguage(_ raw: String?) -> String? {
+        let key = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty, key != "auto" else { return nil }
+        switch key {
+        case "zh", "zh-cn", "zh-hans", "chinese", "mandarin", "中文", "简体中文": return "chinese"
+        case "yue", "cantonese", "粤语", "粵語": return "cantonese"
+        case "en", "english", "英语": return "english"
+        case "ja", "jp", "japanese", "日语": return "japanese"
+        case "ko", "kr", "korean", "韩语": return "korean"
+        case "fr", "french", "法语": return "french"
+        case "de", "german", "德语": return "german"
+        case "es", "spanish", "西班牙语": return "spanish"
+        case "pt", "portuguese", "葡萄牙语": return "portuguese"
+        case "ru", "russian", "俄语": return "russian"
+        case "it", "italian", "意大利语": return "italian"
+        case "ar", "arabic", "阿拉伯语": return "arabic"
+        case "tr", "turkish", "土耳其语": return "turkish"
+        case "th", "thai", "泰语": return "thai"
+        case "vi", "vietnamese", "越南语": return "vietnamese"
+        case "ms", "malay", "马来语": return "malay"
+        case "id", "indonesian", "印尼语": return "indonesian"
+        case "tl", "fil", "filipino", "tagalog", "菲律宾语": return "filipino"
+        case "hi", "hindi", "印地语": return "hindi"
+        case "pl", "polish", "波兰语": return "polish"
+        case "cs", "czech", "捷克语": return "czech"
+        case "nl", "dutch", "荷兰语": return "dutch"
+        case "uk", "ukrainian", "乌克兰语": return "ukrainian"
+        case "fa", "persian", "farsi", "波斯语": return "persian"
+        case "he", "iw", "hebrew", "希伯来语": return "hebrew"
+        case "km", "khmer", "高棉语": return "khmer"
+        case "my", "burmese", "缅甸语": return "burmese"
+        case "bn", "bengali", "孟加拉语": return "bengali"
+        case "ta", "tamil", "泰米尔语": return "tamil"
+        case "te", "telugu", "泰卢固语": return "telugu"
+        case "mr", "marathi", "马拉地语": return "marathi"
+        case "ur", "urdu", "乌尔都语": return "urdu"
+        case "gu", "gujarati", "古吉拉特语": return "gujarati"
+        default: return key
+        }
+    }
+
+    func matches(detectedLanguage: String, text: String) -> Bool {
+        guard let targetCanonical = canonicalSourceName else { return false }
+        if let detected = Self.canonicalLanguage(detectedLanguage) {
+            return detected == targetCanonical
+        }
+        return self == .simplifiedChinese && text.isMostlyChinese
+    }
+}
+
 enum ASRModelOption: String, CaseIterable, Identifiable, Codable {
     case qwen06b4bit = "mlx-community/Qwen3-ASR-0.6B-4bit"
     case qwen06b8bit = "mlx-community/Qwen3-ASR-0.6B-8bit"

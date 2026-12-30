@@ -127,6 +127,18 @@ struct PipelineTests {
         let pause = AudioFrame(Array(repeating: Float.zero, count: 6000))
         precondition(smart.push(pause, mode: .lowLatency, draftInterval: 1, probability: 0.05)?.isFinal == true)
         print("PASS: glossary, VAD hysteresis and punctuation")
+        precondition(TargetLanguageOption.simplifiedChinese.matches(detectedLanguage: "Chinese", text: "你好"))
+        precondition(TargetLanguageOption.simplifiedChinese.matches(detectedLanguage: "", text: "今天天气真不错"))
+        precondition(!TargetLanguageOption.simplifiedChinese.matches(detectedLanguage: "English", text: "Hello"))
+        precondition(!TargetLanguageOption.simplifiedChinese.matches(detectedLanguage: "Cantonese", text: "你好"))
+        precondition(!TargetLanguageOption.traditionalChinese.matches(detectedLanguage: "Chinese", text: "你好"))
+        precondition(TargetLanguageOption.english.matches(detectedLanguage: "English", text: "Hello world"))
+        precondition(!TargetLanguageOption.english.matches(detectedLanguage: "Chinese", text: "你好"))
+        precondition(TargetLanguageOption.japanese.matches(detectedLanguage: "Japanese", text: "こんにちは"))
+        precondition(!TargetLanguageOption.japanese.matches(detectedLanguage: "Chinese", text: "こんにちは"))
+        precondition(TargetLanguageOption.cantonese.matches(detectedLanguage: "Cantonese", text: "唔该"))
+        precondition(!TargetLanguageOption.cantonese.matches(detectedLanguage: "Chinese", text: "谢谢"))
+        print("PASS: global target language matching and skip rules")
         if CommandLine.arguments.contains("--fixture") {
             let settings = SettingsStore()
             var received = false
@@ -206,6 +218,9 @@ struct PipelineTests {
                     precondition(coordinator.finalLine == nil && coordinator.draftLine == nil)
                     print("PASS: display", route, "and cleanup")
                 }
+                let originalTranslateInput = settings.translateVoiceInput
+                settings.translateVoiceInput = false
+                defer { settings.translateVoiceInput = originalTranslateInput }
                 for allowed in [false, true] {
                     coordinator.allowVoiceInput = allowed
                     let client = Process()

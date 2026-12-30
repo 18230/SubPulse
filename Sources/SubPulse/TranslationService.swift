@@ -16,11 +16,13 @@ final class TranslationService {
     func translateWithOpenAICompatible(
         text: String,
         previousContext: [String],
-        settings: SettingsStore
+        settings: SettingsStore,
+        detectedLanguage: String = ""
     ) async -> (translated: String, warning: String?) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return ("", nil) }
-        if settings.sourceLanguage == .chinese || cleaned.isMostlyChinese {
+        let target = settings.targetLanguage
+        if target.matches(detectedLanguage: detectedLanguage.isEmpty ? (settings.sourceLanguage.asrName ?? "") : detectedLanguage, text: cleaned) {
             return (cleaned, nil)
         }
 
@@ -36,9 +38,9 @@ final class TranslationService {
         }
 
         let systemPrompt = """
-        你是一个实时视频双语字幕翻译引擎。请把用户的“当前句子”自然、简洁、准确地翻译成简体中文口语字幕。
+        你是一个实时视频双语字幕翻译引擎。请把用户的“当前句子”自然、简洁、准确地翻译成\(target.promptName)口语字幕。
         要求：
-        1. 只输出“当前句子”的中文译文，不要解释、不要加引号、不要重复上文。
+        1. 只输出“当前句子”的\(target.promptName)译文，不要解释、不要加引号、不要重复上文。
         2. 如果输入只是半句话，请按自然语序给出流畅的临时译文。
         """
 

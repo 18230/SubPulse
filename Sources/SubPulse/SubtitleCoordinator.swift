@@ -135,8 +135,8 @@ final class SubtitleCoordinator: ObservableObject {
     private var draftID: Int?
     private var latestDraft = 0
     private var translating: ASRTranscriptionOutput?
-    private var cachedMT: (id: Int, text: String, context: String, model: String, value: String)?
-    private var cachedAPI: (id: Int, text: String, context: [String], model: String, endpoint: String, value: String)?
+    private var cachedMT: (id: Int, text: String, context: String, targetLang: String, model: String, value: String)?
+    private var cachedAPI: (id: Int, text: String, context: [String], targetLang: String, model: String, endpoint: String, value: String)?
     private var apiTasks: [Int: Task<Void, Never>] = [:]
     private let logQueue = DispatchQueue(label: "com.subpulse.logs", qos: .utility)
 
@@ -216,8 +216,8 @@ final class SubtitleCoordinator: ObservableObject {
         let segmenter: SpeechSegmenter
         let draftLine: SubtitleEntry?
         let draftID: Int?
-        let cachedMT: (id: Int, text: String, context: String, model: String, value: String)?
-        let cachedAPI: (id: Int, text: String, context: [String], model: String, endpoint: String, value: String)?
+        let cachedMT: (id: Int, text: String, context: String, targetLang: String, model: String, value: String)?
+        let cachedAPI: (id: Int, text: String, context: [String], targetLang: String, model: String, endpoint: String, value: String)?
     }
 
     private var seqOwner: [Int: StreamOwner] = [:]
@@ -997,63 +997,68 @@ final class SubtitleCoordinator: ObservableObject {
         lastLatencyMs = output.elapsedMs
         if output.audioSec > 0.1 { lastRTF = Double(output.elapsedMs) / 1000 / output.audioSec }
         if owner == .phoneDictation {
-            defer { finishRequest(output.seq) }
-            guard mobileOnline, allowVoiceInput else { return }
-            let preview = SubtitleEntry(
-                id: UUID(), timestamp: Date(),
-                startOffsetSec: timelineBase + active.segment.start,
-                endOffsetSec: timelineBase + active.segment.end,
-                originalText: text, translatedText: text,
-                detectedLanguage: output.language, isFinal: output.isFinal,
-                latencyMs: output.elapsedMs
-            )
+            guard mobileOnline, allowVoiceInput else { finishRequest(output.seq); return }
             if !output.isFinal {
+                let preview = SubtitleEntry(
+                    id: UUID(), timestamp: Date(),
+                    startOffsetSec: timelineBase + active.segment.start,
+                    endOffsetSec: timelineBase + active.segment.end,
+                    originalText: text, translatedText: text,
+                    detectedLanguage: output.language, isFinal: false,
+                    latencyMs: output.elapsedMs
+                )
                 draftCost = 0.5 * draftCost + 0.5 * Double(output.elapsedMs) / 1000
                 publishMobile(preview, id: output.utteranceId, sendToPhone: false)
+                finishRequest(output.seq)
                 return
             }
-            publishMobile(preview, id: output.utteranceId, sendToPhone: false)
-            guard let result = voiceInput.commit(text, id: output.utteranceId) else { return }
-            switch result {
-            case .inserted: inputCounts.inserted += 1
-            case .copied: inputCounts.copied += 1
-            case .protected: inputCounts.protected += 1
-            case .failed: inputCounts.failed += 1
+            let target = settings.targetLanguage
+            if settings.translateVoiceInput,
+               settings.translationBackend == .localHyMT,
+               let model = currentLoadedMTModelId,
+               !target.matches(detectedLanguage: output.language, text: text) {
+                translating = output
+                let targetName = target.promptName
+                if let cachedMT, cachedMT.id == output.utteranceId, cachedMT.text == text,
+                   cachedMT.model == model, cachedMT.context.isEmpty, cachedMT.targetLang == targetName {
+                    finishTranslation(output.seq, cachedMT.value, 0)
+                } else {
+                    asrBridge?.translate(seq: output.seq, text: text, context: "", targetLang: targetName, sourceLang: output.language)
+                }
+                return
             }
-            if let diagnostic = voiceInput.lastDiagnostic {
-                lastInputDetail = Self.inputDetailMessage(diagnostic)
-                appendLog(diagnostic.logSummary)
-            }
-            if lastDictatedText.isEmpty {
-                lastDictatedText = String(text.prefix(180))
-            } else {
-                let sep = VoiceInput.separator(lastDictatedText.last, text.first)
-                lastDictatedText = String((lastDictatedText + sep + text).suffix(180))
-            }
-            inputResult = result.rawValue
-            mobileMessage = result.rawValue
-            mobile?.inputStatus(result.rawValue, text: text)
+            commitDictationResult(output, text: text, translatedText: text, segment: active.segment, mtMs: 0)
+            finishRequest(output.seq)
             return
         }
         if output.isFinal && !owner.isPhone { appendLog("识别[\(output.language)](\(output.elapsedMs)ms): \(text)") }
+        let target = settings.targetLanguage
+        if target.matches(detectedLanguage: output.language, text: text) {
+            publish(output, active.segment, text, 0, nil, owner: owner)
+            finishRequest(output.seq)
+            return
+        }
         let context = owner.isPhone ? [] : history.suffix(2).map(\.originalText)
         let backend = settings.translationBackend
         if backend == .localHyMT, let model = currentLoadedMTModelId {
             translating = output
             let hint = context.joined(separator: " ")
+            let targetName = target.promptName
             if let cachedMT, cachedMT.id == output.utteranceId, cachedMT.text == text,
-               cachedMT.model == model, cachedMT.context == hint {
+               cachedMT.model == model, cachedMT.context == hint, cachedMT.targetLang == targetName {
                 finishTranslation(output.seq, cachedMT.value, 0)
             } else {
-                asrBridge?.translate(seq: output.seq, text: text, context: hint)
+                asrBridge?.translate(seq: output.seq, text: text, context: hint, targetLang: targetName, sourceLang: output.language)
             }
             return
         }
-        if !owner.isPhone && backend == .openAICompatible && settings.sourceLanguage != .chinese && !text.isMostlyChinese {
+        if !owner.isPhone && backend == .openAICompatible {
             let model = settings.apiModel
             let endpoint = settings.apiBaseURL
+            let targetName = target.promptName
             if let cachedAPI, cachedAPI.id == output.utteranceId, cachedAPI.text == text,
-               cachedAPI.context == context, cachedAPI.model == model, cachedAPI.endpoint == endpoint {
+               cachedAPI.context == context, cachedAPI.targetLang == targetName,
+               cachedAPI.model == model, cachedAPI.endpoint == endpoint {
                 publish(output, active.segment, cachedAPI.value, 0, nil, owner: owner)
                 finishRequest(output.seq)
                 return
@@ -1065,11 +1070,11 @@ final class SubtitleCoordinator: ObservableObject {
                 defer { self.apiTasks[output.seq] = nil }
                 guard !Task.isCancelled, self.settings.translationBackend == backend else { return }
                 let (value, warning) = await self.translationService.translateWithOpenAICompatible(
-                    text: text, previousContext: context, settings: self.settings)
+                    text: text, previousContext: context, settings: self.settings, detectedLanguage: output.language)
                 guard !Task.isCancelled, token == self.session, self.settings.translationBackend == backend,
                       output.isFinal || self.relevant(output) else { return }
                 if warning == nil, !value.isEmpty {
-                    self.cachedAPI = (output.utteranceId, text, context, model, endpoint, value)
+                    self.cachedAPI = (output.utteranceId, text, context, targetName, model, endpoint, value)
                 }
                 let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
                 self.publish(output, active.segment, value, ms, warning, owner: owner)
@@ -1080,13 +1085,63 @@ final class SubtitleCoordinator: ObservableObject {
         finishRequest(output.seq)
     }
 
+    private func commitDictationResult(
+        _ output: ASRTranscriptionOutput,
+        text: String,
+        translatedText: String,
+        segment: SpeechSegment,
+        mtMs: Int
+    ) {
+        let trimmed = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayText = trimmed.isEmpty || trimmed == text
+            ? text
+            : Glossary(settings.glossary).apply(trimmed)
+        let entry = SubtitleEntry(
+            id: UUID(), timestamp: Date(),
+            startOffsetSec: timelineBase + segment.start,
+            endOffsetSec: timelineBase + segment.end,
+            originalText: text, translatedText: displayText,
+            detectedLanguage: output.language, isFinal: true,
+            latencyMs: output.elapsedMs + mtMs
+        )
+        publishMobile(entry, id: output.utteranceId, sendToPhone: false)
+        guard mobileOnline, allowVoiceInput,
+              let result = voiceInput.commit(displayText, id: output.utteranceId) else { return }
+        switch result {
+        case .inserted: inputCounts.inserted += 1
+        case .copied: inputCounts.copied += 1
+        case .protected: inputCounts.protected += 1
+        case .failed: inputCounts.failed += 1
+        }
+        if let diagnostic = voiceInput.lastDiagnostic {
+            lastInputDetail = Self.inputDetailMessage(diagnostic)
+            appendLog(diagnostic.logSummary)
+        }
+        if lastDictatedText.isEmpty {
+            lastDictatedText = String(displayText.prefix(180))
+        } else {
+            let sep = VoiceInput.separator(lastDictatedText.last, displayText.first)
+            lastDictatedText = String((lastDictatedText + sep + displayText).suffix(180))
+        }
+        inputResult = result.rawValue
+        mobileMessage = result.rawValue
+        mobile?.inputStatus(result.rawValue, text: displayText)
+    }
+
     private func finishTranslation(_ seq: Int, _ value: String, _ ms: Int, warning: String? = nil) {
         guard let active = queue.active, active.seq == seq, let output = translating else { return }
         let owner = seqOwner[seq] ?? (mobileOnline ? .phoneCaption : .desktop)
+        let targetName = settings.targetLanguage.promptName
         defer { finishRequest(seq) }
         if !value.isEmpty, let model = currentLoadedMTModelId {
             cachedMT = (output.utteranceId, output.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                        owner.isPhone ? "" : history.suffix(2).map(\.originalText).joined(separator: " "), model, value)
+                        owner.isPhone ? "" : history.suffix(2).map(\.originalText).joined(separator: " "),
+                        targetName, model, value)
+        }
+        if owner == .phoneDictation {
+            let rawText = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            commitDictationResult(output, text: rawText, translatedText: value.isEmpty ? rawText : value, segment: active.segment, mtMs: ms)
+            return
         }
         if relevant(output) { publish(output, active.segment, value, ms, warning, owner: owner) }
     }

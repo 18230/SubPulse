@@ -24,6 +24,14 @@ final class SettingsStore: ObservableObject {
         didSet { save(sourceLanguage.rawValue, for: .sourceLang) }
     }
 
+    @Published var targetLanguage: TargetLanguageOption {
+        didSet { save(targetLanguage.rawValue, for: .targetLang) }
+    }
+
+    @Published var translateVoiceInput: Bool {
+        didSet { save(translateVoiceInput, for: .translateVoiceInput) }
+    }
+
     @Published var latencyMode: LatencyMode {
         didSet { save(latencyMode.rawValue, for: .latencyMode) }
     }
@@ -107,7 +115,7 @@ final class SettingsStore: ObservableObject {
     @Published var isOverlayVisible: Bool = true
 
     private enum Key: String {
-        case model, mtModel, sourceLang, latencyMode, audioSource
+        case model, mtModel, sourceLang, targetLang, translateVoiceInput, latencyMode, audioSource
         case translationBackend, apiBaseURL, apiKey, apiModel
         case showOriginalLine, clickThrough, mobileDisplay
         case allowVoiceInput, lastMobileHost, autoStartMobile
@@ -123,6 +131,8 @@ final class SettingsStore: ObservableObject {
         self.selectedModel = ASRModelOption(rawValue: defaults.string(forKey: Key.model.rawValue) ?? "") ?? .qwen06b4bit
         self.selectedMTModel = MTModelOption(rawValue: defaults.string(forKey: Key.mtModel.rawValue) ?? "") ?? .hymt2_18b_4bit
         self.sourceLanguage = SourceLanguageOption(rawValue: defaults.string(forKey: Key.sourceLang.rawValue) ?? "") ?? .auto
+        self.targetLanguage = TargetLanguageOption(rawValue: defaults.string(forKey: Key.targetLang.rawValue) ?? "") ?? .simplifiedChinese
+        self.translateVoiceInput = defaults.object(forKey: Key.translateVoiceInput.rawValue) as? Bool ?? true
         self.latencyMode = LatencyMode(rawValue: defaults.string(forKey: Key.latencyMode.rawValue) ?? "") ?? .lowLatency
         self.audioSource = AudioSourceOption(rawValue: defaults.string(forKey: Key.audioSource.rawValue) ?? "") ?? .systemAudio
         self.translationBackend = TranslationBackend(rawValue: defaults.string(forKey: Key.translationBackend.rawValue) ?? "") ?? .localHyMT
