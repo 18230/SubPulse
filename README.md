@@ -1,70 +1,45 @@
-# SubPulse · macOS v0.9.13 + Android v0.9.12 本地实时双语字幕与手机语音输入
+# SubPulse
 
-专为 Apple Silicon Mac（macOS 14.0+）和 Android 手机（Android 10–16）设计的**本地离线、透明置顶、鼠标可穿透**实时双语字幕与语音输入工具。
+SubPulse shows live bilingual captions for audio playing on your Mac. Read the transcript above its translation in a floating window while you watch a video or listen to a podcast.
 
-## 核心特性
+Speech recognition and translation run locally on Apple silicon by default. Once you download the models, you can use SubPulse offline.
 
-- **双本地 MLX 离线引擎（零 API 成本）**
-  - 语音识别：`Qwen3-ASR`（0.6B / 1.7B 的 4-bit / 8-bit 自由切换，首次使用在「模型管理」中下载）
-  - 专用翻译：腾讯混元 **`Hy-MT2`（1.8B 4-bit / 8-bit）或 `HY-MT1.5 7B`**，支持 **33 种核心语言互译**（含繁體中文、粤语等变体）；可在「设置 → 翻译与术语」或菜单栏切换**全局翻译目标语言**（适用于电脑和手机字幕，以及已开启自动翻译的语音输入和剪贴板文本），当识别语言与目标语言相同时自动跳过翻译。
-  - 可选：自定义 OpenAI 兼容 LLM API（仅用于 Mac 本机字幕）
-- **常驻不抢焦点悬浮框**
-  - 透明置顶悬浮条，支持全屏空间置顶与鼠标穿透锁定；除非主动隐藏，否则始终常驻。
-  - **灰字斜体草稿 + 白字定稿**，独立进程 Silero VAD 智能切句，支持自定义术语表（`原词=译词`）。
-  - Mac 本机实时翻译与手机服务完全解耦；手机临时语音输入插队时，不重置本机字幕上下文与时间轴，结束后无缝恢复。
-- **安卓手机免扫码连接（模型在 Mac 运行，通信无需 ADB）**
-  - 同一局域网下打开 Mac 和手机 App 即可**自动发现并 TLS 加密直连**，无需扫码、无需手动输 IP、无需相机权限。
-  - 手机连接卡片和授权提示根据电脑端报告的系统显示 Mac、Windows 或 Linux。旧版或未知系统显示「电脑」。当前桌面应用仅支持 macOS。
-  - 待机双向状态心跳（安卓前台每 5 秒探测，Mac 超过 10 秒自动回到等待态）；推流中 3 秒 WebSocket 心跳。
-  - **实时翻译**：Android 14+ 默认直接授权共享「整个屏幕」音频（Android 10–13 原生即为整个屏幕），手机与 Mac 悬浮框可同步显示字幕。
-  - **长按语音输入**。按住时录音只保存在手机内存中，电脑端仅维持授权连接、输入框定位和可选的自动降音量。松开后整段上传，在电脑本地识别。左滑取消会丢弃录音，右滑松开输入并按一次回车，滑回中间恢复普通输入。单次录音最长 5 分钟，超限丢弃。
-  - **语音标点**。在 Mac 设置的「手机连接」里选择智能标点、简洁标点（默认）或无标点。简洁标点省略句末句号，保留问号、感叹号。长停顿会自动缩短，识别时保留前后语音，长录音按有效语音长度分段，最后一次写入。字幕和剪贴板原文不受影响。
-  - **语音整理**。在「设置 → 手机连接」里，数字格式化默认开启，口语整理默认关闭。数字格式化处理明确的中文金额、日期、时间、百分数和编号。口语整理只清理有明显停顿边界的填充词（包括连续的「呃。呃。」和「呃……」），保留单独的回应和引号内的文字。两项只处理语音输入文本，不修改附带的剪贴板内容。
-  - **长语音检查**。两端均为 v0.9.12 或更高版本时，松手上传完成后会核对录音字节数。电脑逐段检查识别结果，缺段、空段、顺序异常时提示重试，整次不写入、不回车。检查无法保证模型逐字识别正确。
-  - **回车会触发当前应用的操作**，例如在聊天软件中发送消息。没有识别到文字、焦点变更、密码框、仅复制到剪贴板或无法确认写入时，跳过回车。新版手机语音输入需要电脑端 v0.9.11 或更高版本。
+[Download the latest release](https://github.com/18230/SubPulse/releases/latest) · [Installation guide in Chinese](安装说明.txt)
 
-## 安装与使用
+## Get started on Mac
 
-[下载配套安装包和 SHA-256 校验文件](https://github.com/18230/SubPulse/releases/tag/v0.9.13)
+1. On an Apple silicon Mac running macOS 14 or later, open the DMG and drag **SubPulse** into Applications.
+2. Open **模型管理** (Model Manager) and download the speech and translation models.
+3. Choose **开始实时翻译** (Start Live Translation) from the menu bar and allow system audio capture when prompted.
 
-### Mac 端（Apple Silicon · macOS 14.0+）
-1. 打开构建好的 `SubPulse-0.9.13-arm64.dmg`，将 `SubPulse.app` 拖入「应用程序」并打开。
-   - 若为本地自签名未公证构建，首次跨机打开如被拦截，请在「系统设置 → 隐私与安全性」点击「仍要打开」。
-2. 在「模型管理」点击「下载所选模型」（默认组合约 1.73 GB），下载保存在 `~/Library/Application Support/SubPulse/Models/`。
-3. **本机实时翻译**：点击菜单栏 SubPulse 图标 →「开始实时翻译」，按提示授予「录屏与系统录音」权限。
-4. **手机语音输入**：在「系统设置 → 隐私与安全性 → 辅助功能」勾选 `SubPulse`，即可向光标所在输入框直接输入。
-5. **手机连接**：「手机服务」默认开启并记住状态；首次连接时核对手机上的编号，在 Mac「手机连接」中点「允许」。以后同一设备会自动重连，可随时撤销授权。
+## Optional Android companion
 
-> [!NOTE]
-> 设备授权覆盖音频、语音输入和剪贴板。仅允许自己的设备。从 v0.9.1 或更早的发布升级时，请同时更新两端并重新确认设备授权。
+Install the APK on Android 10–16 and connect both devices to the same Wi-Fi network. Your phone discovers the Mac automatically. Match the device code and approve the connection on your Mac.
 
-在「设置 → 手机连接」中，「同步剪贴板时自动翻译（仅文本）」和「语音输入时自动翻译」默认关闭，可以分别开启。语音输入的翻译设置与「翻译与术语」中的选项同步。关闭时，语音输入保留识别原文，剪贴板同步保留原文。实时字幕翻译不受影响。
+- **Live captions** — Translate audio playing on your phone and show captions on either screen or both.
+- **Dictation** — Hold to record on your phone. Release to send the audio to your Mac. With Accessibility access, SubPulse types the transcript at the cursor.
+- **Clipboard** — Share text and images between devices.
 
-### 安卓端（Android 10–16）
-1. 安装 `SubPulse-0.9.12-android.apk`。
-2. 确保手机和 Mac 连接同一局域网 Wi-Fi，打开 App，核对编号后在 Mac 允许连接。手机首次信任新 Mac 时按提示确认，连接成功后显示绿点。
-3. 切到「实时翻译」点击开始（允许悬浮窗/录音/通知并确认共享整个屏幕），或切到「语音输入」长按中间圆形麦克风按钮说话、松开完成。
+<details>
+<summary>Build from source</summary>
 
-## 开发者构建
+### macOS
 
-```bash
-# Mac 端（需要 Apple 命令行工具、uv、rsync）
-./scripts/setup_engine.sh   # 自动锁定 macOS 14.0 arm64 的 mlx 0.32.5 wheel
-./scripts/build_app.sh      # 自动检测本地 "SubPulse Local Dev" 证书或回退 ad-hoc
-./scripts/package_dmg.sh    # 输出 dist/SubPulse-0.9.13-arm64.dmg
+Requires Xcode Command Line Tools, `uv`, and `rsync`.
 
-# 安卓端（需要 JDK 21、Android SDK 37）
-cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
-```
-
-若配置了 `~/Library/Application Support/SubPulse/Signing/android-signing.properties`，安卓 `assembleRelease` 会自动使用固定 release keystore 签名；否则回退为 debug 签名。
-
-## 回归测试
-
-```bash
+```sh
+./scripts/setup_engine.sh
+./scripts/build_app.sh
 ./scripts/test.sh
-./scripts/test.sh --demo
-engine/.venv/bin/python Tests/test_model_cache.py
 ```
 
-诊断日志位于 `~/Library/Logs/SubPulse.log`（语音输入仅记录元数据，不记录转写正文）。
+### Android
+
+Requires JDK 21 and Android SDK 37.
+
+```sh
+cd android
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+```
+
+</details>
