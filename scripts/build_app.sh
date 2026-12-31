@@ -29,6 +29,7 @@ swiftc -O \
   -framework AVFoundation \
   -framework CoreMedia \
   -framework CoreAudio \
+  -framework AudioToolbox \
   -framework UniformTypeIdentifiers \
   "${SWIFT_FILES[@]}" \
   -o "$BUILD_DIR/$APP_NAME"
@@ -68,9 +69,9 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.9.1</string>
+    <string>0.9.13</string>
     <key>CFBundleVersion</key>
-    <string>16</string>
+    <string>29</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

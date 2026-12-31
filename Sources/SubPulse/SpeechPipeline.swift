@@ -93,13 +93,29 @@ struct SpeechQueue {
     private(set) var active: (seq: Int, segment: SpeechSegment)?
     var hasFinal: Bool { !finals.isEmpty || active?.segment.isFinal == true }
 
-    mutating func offer(_ segment: SpeechSegment) {
+    static let maxPendingFinals = 16
+
+    // A resumed stream gets a new sequence number. Ignore callbacks from before the switch.
+    func suspended() -> SpeechQueue {
+        var copy = self
+        if let segment = active?.segment, segment.isFinal { copy.finals.insert(segment, at: 0) }
+        copy.active = nil
+        return copy
+    }
+
+    @discardableResult mutating func offer(_ segment: SpeechSegment, capacity: Int = Self.maxPendingFinals) -> Bool {
+        var dropped = false
         if segment.isFinal {
             draft = nil
+            if finals.count >= capacity {
+                finals.removeFirst()
+                dropped = true
+            }
             finals.append(segment)
         } else {
             draft = segment
         }
+        return !dropped
     }
 
     mutating func take(seq: Int) -> SpeechSegment? {

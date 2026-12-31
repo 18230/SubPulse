@@ -24,7 +24,7 @@ final class VoicePulseView extends View {
     void setState(String nextPhase) {
         String resolved = nextPhase == null ? "idle" : nextPhase;
         boolean active = "connecting".equals(resolved) || "listening".equals(resolved) ||
-            "speaking".equals(resolved) || "processing".equals(resolved);
+            "return".equals(resolved) || "speaking".equals(resolved) || "processing".equals(resolved);
         phase = resolved;
         if (active && !animating) {
             animating = true;
@@ -65,8 +65,9 @@ final class VoicePulseView extends View {
             case "connecting": color = 0xffd98a1c; break;
             case "listening": color = 0xff0c8a70; break;
             case "speaking": color = 0xff0aa07d; break;
-            case "processing": color = 0xff2b6cb0; break;
-            case "cancel": color = 0xffd14343; break;
+            case "return": color = 0xff0b6b5a; break;
+            case "processing": color = 0xff0b6b5a; break;
+            case "cancel": color = 0xff0b6b5a; break;
             case "done": color = 0xff0b6b5a; break;
             default: color = 0xffc2ceca; break;
         }
@@ -81,6 +82,7 @@ final class VoicePulseView extends View {
                 case "listening":
                     ratio = 0.20f + 0.22f * (float) (0.5 + 0.5 * Math.sin(t * 2.8 - i * 0.55));
                     break;
+                case "return":
                 case "speaking":
                     float ripple = 0.82f + 0.18f * (float) Math.sin(t * 14.0 + i * 1.3);
                     ratio = Math.min(1f, Math.max(0.18f, smoothLevel * 1.35f * weights[i] * ripple + 0.18f));

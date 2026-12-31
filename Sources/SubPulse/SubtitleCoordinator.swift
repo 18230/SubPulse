@@ -144,11 +144,18 @@ final class SubtitleCoordinator: ObservableObject {
     private var currentLoadedModelId: String?
     private var currentLoadedMTModelId: String?
 
-    init(settings: SettingsStore, voiceInput: VoiceInput? = nil) {
+    init(settings: SettingsStore, voiceInput: VoiceInput? = nil, audioDucker: AudioDucker? = nil, clipboardTracker: ClipboardRecencyTracker? = nil) {
         self.voiceInput = voiceInput ?? VoiceInput()
+        self.audioDucker = audioDucker ?? AudioDucker()
+        self.clipboardTracker = clipboardTracker ?? ClipboardRecencyTracker()
         self.settings = settings
-        self.allowVoiceInput = true
-        settings.allowVoiceInput = true
+        self.voiceInput.onInternalBoardWrite = { [weak self] changeCount in
+            self?.clipboardTracker.markInternalWrite(changeCount)
+        }
+        self.clipboardTracker.onUserCopy = { [weak self] item in
+            self?.handleUserCopyForSync(item)
+        }
+        self.allowVoiceInput = settings.allowVoiceInput
         let addresses = MobileBridge.addresses
         self.mobileAddresses = addresses
         if addresses.contains(settings.lastMobileHost) {
@@ -181,7 +188,16 @@ final class SubtitleCoordinator: ObservableObject {
 
     @Published private(set) var mobileMode = false
     @Published private(set) var mobileOnline = false
-    @Published private(set) var pairingImage: NSImage?
+    @Published var selectedSettingsTab = 0
+    @Published private(set) var mobileReady = false
+    @Published private(set) var pendingDevices: [MobileBridge.Device] = []
+    @Published private(set) var trustedDevices: [MobileBridge.Device] = []
+    var onDeviceRequest: (() -> Void)?
+
+    func decideDevice(_ device: MobileBridge.Device, action: String) {
+        mobile?.decide(device, action: action)
+    }
+
     @Published var mobileHost = "" {
         didSet {
             if !mobileHost.isEmpty && settings.lastMobileHost != mobileHost {
@@ -197,13 +213,52 @@ final class SubtitleCoordinator: ObservableObject {
         didSet {
             settings.allowVoiceInput = allowVoiceInput
             mobile?.allowInput(allowVoiceInput)
-            if !allowVoiceInput && isDictating { resetPipeline() }
+            if !allowVoiceInput && isDictating {
+                pendingClipboard = nil
+                audioDucker.restore()
+                resetPipeline()
+            }
         }
     }
     var isDictating: Bool { mobileSource == .dictation }
     @Published private(set) var lastInputDetail = ""
     private let voiceInput: VoiceInput
+    private let audioDucker: AudioDucker
+    private let clipboardTracker: ClipboardRecencyTracker
+    private enum ComboKind { case text, image }
+    private var pendingClipboard: ClipboardRecencyTracker.RecentClipboard?
+    private var comboKindThisSession: ComboKind?
+    private enum ClipTranslateTarget { case toPhone, toMac }
+    private var nextClipTranslateSeq = -1
+    private var pendingClipTranslations: [Int: (id: Int64, text: String, target: ClipTranslateTarget)] = [:]
     private var finishingInput = false
+    private var requestReturn = false
+    private var returnTask: Task<Void, Never>?
+    private var dictation = DictationBuffer()
+    private var detectorDrain: Task<Void, Never>?
+    private var stagedSpeech = ""
+    private var returnText = ""
+    private var stagedOriginal = ""
+    private var stagedID = 0
+    private var inputOverloaded = false
+    private var integrity = DictationIntegrity()
+
+    private func discardStagedInput() {
+        detectorDrain?.cancel()
+        detectorDrain = nil
+        dictation = DictationBuffer()
+        requestReturn = false
+        returnTask?.cancel()
+        returnTask = nil
+        stagedSpeech = ""
+        returnText = ""
+        stagedOriginal = ""
+        stagedID = 0
+        inputOverloaded = false
+        integrity = DictationIntegrity()
+        finishingInput = false
+    }
+
     private var inputResult = "未识别到语音"
     private enum StreamOwner {
         case desktop
@@ -213,6 +268,7 @@ final class SubtitleCoordinator: ObservableObject {
     }
 
     private struct DesktopSnapshot {
+        let queue: SpeechQueue
         let segmenter: SpeechSegmenter
         let draftLine: SubtitleEntry?
         let draftID: Int?
@@ -227,10 +283,12 @@ final class SubtitleCoordinator: ObservableObject {
     private var mobile: MobileBridge?
     private var mobileSeenExpiry: Task<Void, Never>?
     @Published private(set) var mobileLine: SubtitleEntry?
+    @Published private(set) var pinnedLine: SubtitleEntry?
     private var mobileExpiry: Task<Void, Never>?
 
     // Desktop and phone share the overlay bar, while phone audio stays out of Mac history/export.
     var overlayLine: SubtitleEntry? {
+        if let pinnedLine { return pinnedLine }
         if mobileOnline {
             if isDictating { return mobileLine }
             return settings.mobileDisplay.showsMac ? (mobileLine ?? draftLine ?? finalLine) : (draftLine ?? finalLine)
@@ -254,6 +312,22 @@ final class SubtitleCoordinator: ObservableObject {
         }
     }
 
+    func pinOverlay(text: String, original: String = "") {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pinnedLine = SubtitleEntry(
+            id: UUID(), timestamp: Date(),
+            startOffsetSec: 0, endOffsetSec: 0,
+            originalText: original, translatedText: trimmed,
+            detectedLanguage: "", isFinal: true, latencyMs: 0
+        )
+        settings.isOverlayVisible = true
+    }
+
+    func unpinOverlay() {
+        pinnedLine = nil
+    }
+
     private func clearMobileLine() {
         mobileExpiry?.cancel()
         mobileExpiry = nil
@@ -263,14 +337,9 @@ final class SubtitleCoordinator: ObservableObject {
     private func publishMobile(_ entry: SubtitleEntry, id: Int, sendToPhone: Bool = true) {
         guard mobileOnline else { return }
         if sendToPhone && settings.mobileDisplay.showsPhone { mobile?.send(entry, id: id) }
-        mobileLine = entry
         mobileExpiry?.cancel()
-        mobileExpiry = Task { [weak self] in
-            // Match the Android overlay's draft and final durations.
-            do { try await Task.sleep(for: .milliseconds(entry.isFinal ? 6500 : 4000)) }
-            catch { return }
-            self?.mobileLine = nil
-        }
+        mobileExpiry = nil
+        mobileLine = entry
     }
 
     func refreshAddresses() {
@@ -327,10 +396,21 @@ final class SubtitleCoordinator: ObservableObject {
                 guard modelsReady else { stopMobile("模型加载超时"); return }
                 let server = MobileBridge()
                 mobile = server
-                server.onReady = { [weak self] qr in
+                server.onDevices = { [weak self] requests, trusted in
                     guard let self else { return }
+                    let showRequest = self.pendingDevices.isEmpty && !requests.isEmpty
+                    self.pendingDevices = requests
+                    self.trustedDevices = trusted
+                    if showRequest {
+                        self.selectedSettingsTab = 1
+                        self.onDeviceRequest?()
+                    }
+                }
+                server.onReady = { [weak self] in
+                    guard let self else { return }
+                    self.clipboardTracker.start()
                     self.mobile?.allowInput(self.allowVoiceInput)
-                    self.pairingImage = qr
+                    self.mobileReady = true
                     self.mobileMessage = self.mobilePeerIP.isEmpty ? "服务已开启，等待手机" : "手机已连接（\(self.mobilePeerIP)）"
                     self.starting = false
                     if !self.isListening { self.status = .ready(self.currentLoadedModelId.map { self.shortModelName($0) } ?? "就绪") }
@@ -345,7 +425,8 @@ final class SubtitleCoordinator: ObservableObject {
                 }
                 server.onConnection = { [weak self] source in
                     guard let self else { return }
-                    let wasDictating = self.isDictating
+                    let keepPreview = self.isDictating && !self.lastDictatedText.isEmpty
+                    self.discardStagedInput()
                     let connected = source != nil
                     self.mobileOnline = connected
                     self.mobileSource = source
@@ -358,12 +439,21 @@ final class SubtitleCoordinator: ObservableObject {
                         self.finishingInput = false
                         self.inputResult = "未识别到语音"
                         self.inputCounts = (0, 0, 0, 0)
+                        self.comboKindThisSession = nil
                         self.lastDictatedText = ""
                         self.lastInputDetail = ""
+                        if source == .dictation && self.allowVoiceInput {
+                            self.pendingClipboard = self.settings.clipboardVoiceCombo ? self.clipboardTracker.recentItem() : nil
+                            if self.settings.duckVolumeWhileDictating { self.audioDucker.duck() }
+                        } else {
+                            self.pendingClipboard = nil
+                            self.audioDucker.restore()
+                        }
                         if self.isListening {
                             // Preserve desktop subtitles, context, timeline, and in-flight API calls while phone takes priority.
                             if self.activeDesktopState == nil {
                                 self.activeDesktopState = DesktopSnapshot(
+                                    queue: self.queue.suspended(),
                                     segmenter: self.segmenter,
                                     draftLine: self.draftLine,
                                     draftID: self.draftID,
@@ -374,6 +464,7 @@ final class SubtitleCoordinator: ObservableObject {
                             self.detector?.stop()
                             self.detector = nil
                             self.detectorFailed = false
+                            self.switchSpeechQueue(to: SpeechQueue())
                             self.segmenter = SpeechSegmenter()
                             self.draftLine = nil
                             self.draftID = nil
@@ -381,11 +472,15 @@ final class SubtitleCoordinator: ObservableObject {
                         } else {
                             self.resetPipeline(clearMobile: true)
                         }
-                    } else if let saved = self.activeDesktopState {
+                        if source == .dictation { self.voiceInput.rememberDictationTarget() }
+                    } else if let saved = self.activeDesktopState, self.isListening {
+                        self.pendingClipboard = nil
+                        self.audioDucker.restore()
                         // Seamlessly resume desktop listening right where it paused.
                         self.detector?.stop()
                         self.detector = nil
                         self.detectorFailed = false
+                        self.switchSpeechQueue(to: saved.queue)
                         self.segmenter = saved.segmenter
                         self.draftLine = saved.draftLine
                         self.draftID = saved.draftID
@@ -394,9 +489,12 @@ final class SubtitleCoordinator: ObservableObject {
                         self.activeDesktopState = nil
                         self.finishingInput = false
                         self.isSpeechActive = self.segmenter.active
-                        if !wasDictating { self.clearMobileLine() }
+                        self.pump()
+                        if !keepPreview { self.clearMobileLine() }
                     } else {
-                        self.resetPipeline(clearMobile: !wasDictating)
+                        self.pendingClipboard = nil
+                        self.audioDucker.restore()
+                        self.resetPipeline(clearMobile: !keepPreview)
                     }
                     switch source {
                     case .dictation:
@@ -419,12 +517,27 @@ final class SubtitleCoordinator: ObservableObject {
                         self.status = .ready(self.currentLoadedModelId.map { self.shortModelName($0) } ?? "就绪")
                     }
                 }
-                server.onFinish = { [weak self] in self?.finishVoiceInput() }
+                server.onFinish = { [weak self] pressReturn in self?.finishVoiceInput(pressReturn: pressReturn) }
                 server.onAudio = { [weak self] frame in
                     guard let self, self.mobileOnline, !self.finishingInput,
                           !self.isDictating || self.allowVoiceInput else { return }
                     if self.pcmChunkCounter % 4 == 0 { self.audioLevel = min(1, frame.rms * 10) }
                     self.handleIncomingPCM(frame, fromPhone: true)
+                }
+                server.onClipPushText = { [weak self] id, text in
+                    self?.handlePhoneClipboardText(id: id, raw: text)
+                }
+                server.onClipDeliverText = { [weak self] text, alreadyTranslated in
+                    self?.handlePhoneClipboardText(id: 0, raw: text, skipTranslation: alreadyTranslated)
+                }
+                server.onClipPushImage = { [weak self] url, byteCount in
+                    self?.handlePhoneClipboardImage(url: url, byteCount: byteCount)
+                }
+                server.onClipPin = { [weak self] text, original in
+                    self?.pinOverlay(text: text, original: original)
+                }
+                server.onClipUnpin = { [weak self] in
+                    self?.unpinOverlay()
                 }
                 server.onFailure = { [weak self] message in self?.stopMobile(message) }
                 try server.start(settings: settings, host: mobileHost, reset: reset, allowInput: allowVoiceInput)
@@ -437,11 +550,18 @@ final class SubtitleCoordinator: ObservableObject {
     func stopMobile(_ message: String = "") {
         guard mobileMode else { return }
         if !isListening { cancelDownload() }
+        pendingClipboard = nil
+        pendingClipTranslations.removeAll()
+        discardStagedInput()
+        clipboardTracker.stop()
+        audioDucker.restore()
         mobileSeenExpiry?.cancel()
         mobileSeenExpiry = nil
         mobile?.stop()
         mobile = nil
-        pairingImage = nil
+        mobileReady = false
+        pendingDevices.removeAll()
+        trustedDevices.removeAll()
         let wasOnline = mobileOnline
         mobileMode = false
         mobileOnline = false
@@ -453,6 +573,7 @@ final class SubtitleCoordinator: ObservableObject {
                 detector?.stop()
                 detector = nil
                 detectorFailed = false
+                switchSpeechQueue(to: saved.queue)
                 segmenter = saved.segmenter
                 draftLine = saved.draftLine
                 draftID = saved.draftID
@@ -462,6 +583,7 @@ final class SubtitleCoordinator: ObservableObject {
                 finishingInput = false
                 isSpeechActive = segmenter.active
                 clearMobileLine()
+                pump()
                 startDetector()
             } else {
                 resetPipeline()
@@ -609,6 +731,11 @@ final class SubtitleCoordinator: ObservableObject {
     }
 
     func shutdown() {
+        pendingClipboard = nil
+        pendingClipTranslations.removeAll()
+        discardStagedInput()
+        clipboardTracker.stop()
+        audioDucker.restore(immediately: true)
         stopMobile()
         cancelDownload()
         resetPipeline()
@@ -760,10 +887,27 @@ final class SubtitleCoordinator: ObservableObject {
         }
 
         bridge.onTranslation = { [weak self] seq, text, ms in
-            self?.finishTranslation(seq, text, ms)
+            guard let self else { return }
+            if seq < 0 {
+                self.finishClipboardTranslation(seq, text)
+                return
+            }
+            self.finishTranslation(seq, text, ms)
         }
         bridge.onError = { [weak self] seq, msg in
             guard let self else { return }
+            if let seq, seq < 0 {
+                if let pending = self.pendingClipTranslations.removeValue(forKey: seq) {
+                    if pending.target == .toMac {
+                        let result = self.voiceInput.insertClipboardText(pending.text)
+                        self.appendLog("手机剪贴板翻译失败已回退原文: \(result.rawValue), \(msg)")
+                    } else if self.mobileMode, self.settings.syncClipboardToPhone {
+                        self.mobile?.sendClipboardText(text: pending.text)
+                        self.appendLog("剪贴板翻译失败已回退原文: \(msg)")
+                    }
+                }
+                return
+            }
             if let seq {
                 guard let active = self.queue.active, active.seq == seq else { return }
                 if active.segment.isFinal && self.draftID == active.segment.id { self.cancelDraft() }
@@ -819,7 +963,7 @@ final class SubtitleCoordinator: ObservableObject {
     private func resetPipeline(clearMobile: Bool = true) {
         if clearMobile { clearMobileLine() }
         voiceInput.reset()
-        finishingInput = false
+        discardStagedInput()
         inputResult = "未识别到语音"
         inputCounts = (0, 0, 0, 0)
         lastDictatedText = ""
@@ -862,7 +1006,8 @@ final class SubtitleCoordinator: ObservableObject {
         guard currentLoadedModelId != nil else { segmenter.skip(frame.samples.count); return }
         if settings.smartVAD && detector == nil && !detectorFailed { startDetector() }
         if !settings.smartVAD { drainDetector() }
-        if let detector { detector.push(frame.samples) }
+        if let detector { detector.push(frame.samples, dictation: isDictating) }
+        else if isDictating { processWithoutDetector(frame.samples) }
         else { processAudio(frame, probability: nil) }
     }
 
@@ -888,7 +1033,10 @@ final class SubtitleCoordinator: ObservableObject {
     private func drainDetector() {
         guard let vad = detector else { return }
         detector = nil
-        let tail = vad.stop()
+        processWithoutDetector(vad.stop())
+    }
+
+    private func processWithoutDetector(_ tail: [Float]) {
         for i in stride(from: 0, to: tail.count, by: 512) {
             processAudio(AudioFrame(Array(tail[i..<min(tail.count, i + 512)])), probability: nil)
         }
@@ -896,12 +1044,29 @@ final class SubtitleCoordinator: ObservableObject {
 
     private func processAudio(_ frame: AudioFrame, probability: Double?) {
         let mode = settings.latencyMode
-        // Show live dictation previews in the Mac overlay, still throttling against serial model cost.
+        // Only subtitles need draft recognition.
         let interval = queue.hasFinal ? Double.infinity : max(mode.draftRefreshIntervalSec, draftCost * 1.25)
+        if isDictating {
+            if let segment = dictation.push(frame, probability: probability) {
+                enqueue(segment)
+            }
+            if isSpeechActive != dictation.active { isSpeechActive = dictation.active }
+            return
+        }
         if let segment = segmenter.push(frame, mode: mode, draftInterval: interval, probability: probability) {
             enqueue(segment)
         }
         if isSpeechActive != segmenter.active { isSpeechActive = segmenter.active }
+    }
+
+    private func switchSpeechQueue(to next: SpeechQueue) {
+        queue = next
+        seqOwner.removeAll()
+        translating = nil
+        latestDraft = 0
+        cachedMT = nil
+        cachedAPI = nil
+        draftCost = 0
     }
 
     private func enqueue(_ segment: SpeechSegment) {
@@ -909,7 +1074,12 @@ final class SubtitleCoordinator: ObservableObject {
             apiTasks.removeValue(forKey: latestDraft)?.cancel()
             latestDraft = 0
         }
-        queue.offer(segment)
+        if isDictating && segment.isFinal { integrity.expect(segment.id) }
+        // A five-minute batch can yield 19 segments before the first model response.
+        if !queue.offer(segment, capacity: isDictating ? 20 : SpeechQueue.maxPendingFinals) {
+            warningMessage = "识别积压，已跳过过期音频"
+            if isDictating { inputOverloaded = true }
+        }
         pump()
     }
 
@@ -936,14 +1106,51 @@ final class SubtitleCoordinator: ObservableObject {
         acknowledgeInputIfReady()
     }
 
-    private func finishVoiceInput() {
+    private func finishVoiceInput(pressReturn: Bool) {
         guard isDictating, allowVoiceInput, !finishingInput else { return }
+        requestReturn = pressReturn
         finishingInput = true
+        audioDucker.restore()
+        // Let Silero finish already-submitted frames before falling back to level-only detection.
+        // Otherwise a quick release can treat a burst of noise as speech during detector startup.
+        if let detector, detector.hasPendingFrames {
+            detectorDrain = Task { [weak self] in
+                for _ in 0..<500 {
+                    if !detector.hasPendingFrames { break }
+                    try? await Task.sleep(for: .milliseconds(10))
+                    if Task.isCancelled { return }
+                }
+                guard !Task.isCancelled, let self, self.finishingInput else { return }
+                self.detectorDrain = nil
+                self.finalizeDictationAudio()
+            }
+        } else {
+            finalizeDictationAudio()
+        }
+    }
+
+    private func finalizeDictationAudio() {
         drainDetector()
-        // Allow short single-word dictation commands (e.g. "好", "OK") down to 0.2s.
-        if let tail = segmenter.flush(minSamples: 3200) { enqueue(tail) }
+        if let tail = dictation.flush() { enqueue(tail) }
         isSpeechActive = false
         acknowledgeInputIfReady()
+    }
+
+    private func dictationOutcome(for result: VoiceInput.Result) -> String {
+        switch result {
+        case .inserted: return "inserted"
+        case .copied: return "copied"
+        case .protected: return "protected"
+        case .failed: return "failed"
+        }
+    }
+
+    private func dictationSummaryOutcome() -> String {
+        if inputCounts.failed > 0 { return "failed" }
+        if inputCounts.inserted > 0 { return "inserted" }
+        if inputCounts.copied > 0 { return "copied" }
+        if inputCounts.protected > 0 { return "protected" }
+        return "empty"
     }
 
     private func dictationSummary() -> String {
@@ -954,7 +1161,7 @@ final class SubtitleCoordinator: ObservableObject {
             parts.append(inputCounts.inserted == 1 && total == 1 ? VoiceInput.Result.inserted.rawValue : "已输入 \(inputCounts.inserted) 句")
         }
         if inputCounts.copied > 0 {
-            parts.append(inputCounts.copied == 1 && total == 1 ? VoiceInput.Result.copied.rawValue : "\(inputCounts.copied) 句已复制到 Mac 剪贴板")
+            parts.append(inputCounts.copied == 1 && total == 1 ? VoiceInput.Result.copied.rawValue : "\(inputCounts.copied) 句已复制到剪贴板")
         }
         if inputCounts.protected > 0 {
             parts.append(inputCounts.protected == 1 && total == 1 ? VoiceInput.Result.protected.rawValue : "跳过 \(inputCounts.protected) 处密码框")
@@ -962,16 +1169,68 @@ final class SubtitleCoordinator: ObservableObject {
         if inputCounts.failed > 0 {
             parts.append(inputCounts.failed == 1 && total == 1 ? VoiceInput.Result.failed.rawValue : "\(inputCounts.failed) 句写入剪贴板失败")
         }
-        return parts.joined(separator: "，")
+        let base = parts.joined(separator: "，")
+        switch comboKindThisSession {
+        case .text: return base + "（已附带剪贴板）"
+        case .image: return base + "（已附带图片）"
+        case nil: return base
+        }
     }
 
     private func acknowledgeInputIfReady() {
-        guard finishingInput, !queue.hasFinal, queue.active == nil else { return }
+        guard finishingInput, detectorDrain == nil, isDictating, allowVoiceInput, !queue.hasFinal, queue.active == nil else { return }
         finishingInput = false
-        let summary = dictationSummary()
+        if inputOverloaded {
+            mobile?.inputStatus("语音处理积压，本次未输入，请重试", outcome: "failed", done: true)
+            discardStagedInput()
+            return
+        }
+        guard integrity.complete else {
+            clearMobileLine()
+            mobile?.inputStatus("语音识别不完整，未输入或回车，请重试", outcome: "failed", done: true)
+            discardStagedInput()
+            return
+        }
+        let punctuation = settings.dictationPunctuation
+        let original = DictationText.prepare(stagedOriginal, numbers: settings.formatDictationNumbers,
+                                            fillers: settings.cleanDictationFillers)
+        let display = stagedOriginal == stagedSpeech ? original :
+            DictationText.prepare(stagedSpeech, numbers: settings.formatDictationNumbers,
+                                  fillers: settings.cleanDictationFillers)
+        stagedSpeech = punctuation.format(display)
+        if var line = mobileLine {
+            line.originalText = punctuation.format(original)
+            line.translatedText = stagedSpeech
+            line.isFinal = true
+            mobileLine = line
+        }
+        if requestReturn && !stagedSpeech.isEmpty && voiceInput.dictationTargetChanged {
+            discardStagedInput()
+            mobile?.inputStatus("输入框已切换，本次未输入或回车", outcome: "failed", done: true)
+            return
+        }
+        if !stagedSpeech.isEmpty {
+            commitStagedInput(stagedSpeech, id: stagedID)
+        }
+        if requestReturn && inputCounts.inserted == 1 {
+            let text = returnText
+            let image = comboKindThisSession == .image
+            returnTask = Task { [weak self, voiceInput] in
+                let sent = await voiceInput.pressReturnAfterInsertion(text, image: image)
+                guard !Task.isCancelled, let self, self.isDictating, self.allowVoiceInput else { return }
+                self.completeDictation(sent ? " · 已回车" : " · 未回车")
+            }
+            return
+        }
+        completeDictation(requestReturn ? " · 未回车" : "")
+    }
+
+    private func completeDictation(_ suffix: String) {
+        discardStagedInput()
+        let summary = dictationSummary() + suffix
         inputResult = summary
         mobileMessage = summary
-        mobile?.inputStatus(summary, text: lastDictatedText.isEmpty ? nil : lastDictatedText, done: true)
+        mobile?.inputStatus(summary, text: lastDictatedText.isEmpty ? nil : lastDictatedText, outcome: dictationSummaryOutcome(), done: true)
     }
 
     private func relevant(_ output: ASRTranscriptionOutput) -> Bool {
@@ -991,27 +1250,13 @@ final class SubtitleCoordinator: ObservableObject {
             finishRequest(output.seq)
             return
         }
-        if !output.isFinal && (!owner.isPhone || mobileOnline) {
+        if !output.isFinal && owner != .phoneDictation && (!owner.isPhone || mobileOnline) {
             segmenter.updateHint(id: output.utteranceId, text: text, end: active.segment.end)
         }
         lastLatencyMs = output.elapsedMs
         if output.audioSec > 0.1 { lastRTF = Double(output.elapsedMs) / 1000 / output.audioSec }
         if owner == .phoneDictation {
             guard mobileOnline, allowVoiceInput else { finishRequest(output.seq); return }
-            if !output.isFinal {
-                let preview = SubtitleEntry(
-                    id: UUID(), timestamp: Date(),
-                    startOffsetSec: timelineBase + active.segment.start,
-                    endOffsetSec: timelineBase + active.segment.end,
-                    originalText: text, translatedText: text,
-                    detectedLanguage: output.language, isFinal: false,
-                    latencyMs: output.elapsedMs
-                )
-                draftCost = 0.5 * draftCost + 0.5 * Double(output.elapsedMs) / 1000
-                publishMobile(preview, id: output.utteranceId, sendToPhone: false)
-                finishRequest(output.seq)
-                return
-            }
             let target = settings.targetLanguage
             if settings.translateVoiceInput,
                settings.translationBackend == .localHyMT,
@@ -1027,7 +1272,7 @@ final class SubtitleCoordinator: ObservableObject {
                 }
                 return
             }
-            commitDictationResult(output, text: text, translatedText: text, segment: active.segment, mtMs: 0)
+            stageDictationResult(output, text: text, translatedText: text, segment: active.segment, mtMs: 0)
             finishRequest(output.seq)
             return
         }
@@ -1085,7 +1330,7 @@ final class SubtitleCoordinator: ObservableObject {
         finishRequest(output.seq)
     }
 
-    private func commitDictationResult(
+    private func stageDictationResult(
         _ output: ASRTranscriptionOutput,
         text: String,
         translatedText: String,
@@ -1096,17 +1341,55 @@ final class SubtitleCoordinator: ObservableObject {
         let displayText = trimmed.isEmpty || trimmed == text
             ? text
             : Glossary(settings.glossary).apply(trimmed)
+        guard mobileOnline, isDictating, allowVoiceInput, !inputOverloaded else { return }
+        guard integrity.accept(output.utteranceId, text: text) else { return }
+        stagedID = output.utteranceId
+        stagedOriginal += VoiceInput.separator(stagedOriginal.last, text.first) + text
+        stagedSpeech += VoiceInput.separator(stagedSpeech.last, displayText.first) + displayText
         let entry = SubtitleEntry(
             id: UUID(), timestamp: Date(),
             startOffsetSec: timelineBase + segment.start,
             endOffsetSec: timelineBase + segment.end,
-            originalText: text, translatedText: displayText,
+            originalText: stagedOriginal, translatedText: stagedSpeech,
             detectedLanguage: output.language, isFinal: true,
             latencyMs: output.elapsedMs + mtMs
         )
         publishMobile(entry, id: output.utteranceId, sendToPhone: false)
-        guard mobileOnline, allowVoiceInput,
-              let result = voiceInput.commit(displayText, id: output.utteranceId) else { return }
+    }
+
+    // A pause finalizes a recognition segment, never the user's hold-to-talk gesture.
+    private func commitStagedInput(_ displayText: String, id: Int) {
+        returnText = displayText
+        var resultOptional: VoiceInput.Result?
+        var suffix = ""
+        var logExtra = ""
+        if let pending = pendingClipboard {
+            pendingClipboard = nil
+            switch pending {
+            case .text(let quote):
+                let combined = ClipboardRecencyTracker.combine(speech: displayText, clipboard: quote)
+                let comboApplied = combined != displayText
+                if comboApplied {
+                    comboKindThisSession = .text
+                    suffix = "（已附带剪贴板）"
+                    logExtra = ", combo=text, clip_chars=\(quote.count)"
+                }
+                returnText = combined
+                resultOptional = voiceInput.commit(combined, id: id, preserveNewlines: comboApplied)
+            case .image(let snapshot, let byteCount):
+                resultOptional = voiceInput.commitWithImage(displayText, image: snapshot, id: id)
+                if resultOptional == .inserted {
+                    comboKindThisSession = .image
+                    suffix = "（已附带图片）"
+                    logExtra = ", combo=image, img_bytes=\(byteCount)"
+                } else {
+                    logExtra = ", combo=image_skipped, img_bytes=\(byteCount)"
+                }
+            }
+        } else {
+            resultOptional = voiceInput.commit(displayText, id: id)
+        }
+        guard let result = resultOptional else { return }
         switch result {
         case .inserted: inputCounts.inserted += 1
         case .copied: inputCounts.copied += 1
@@ -1114,18 +1397,91 @@ final class SubtitleCoordinator: ObservableObject {
         case .failed: inputCounts.failed += 1
         }
         if let diagnostic = voiceInput.lastDiagnostic {
-            lastInputDetail = Self.inputDetailMessage(diagnostic)
-            appendLog(diagnostic.logSummary)
+            lastInputDetail = Self.inputDetailMessage(diagnostic) + suffix
+            appendLog(diagnostic.logSummary + logExtra)
         }
-        if lastDictatedText.isEmpty {
-            lastDictatedText = String(displayText.prefix(180))
-        } else {
-            let sep = VoiceInput.separator(lastDictatedText.last, displayText.first)
-            lastDictatedText = String((lastDictatedText + sep + displayText).suffix(180))
+        lastDictatedText = displayText
+        let statusMessage = result.rawValue + suffix
+        inputResult = statusMessage
+        mobileMessage = statusMessage
+        mobile?.inputStatus(statusMessage, text: displayText, outcome: dictationOutcome(for: result))
+    }
+
+    private func handleUserCopyForSync(_ item: ClipboardRecencyTracker.RecentClipboard) {
+        guard mobileMode, mobile != nil, settings.syncClipboardToPhone else { return }
+        switch item {
+        case .text(let raw):
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let text = raw.count > 16_000 ? String(raw.prefix(16_000)) + "…" : raw
+            let target = settings.targetLanguage
+            if settings.translateSyncedClipboard,
+               settings.translationBackend == .localHyMT,
+               currentLoadedMTModelId != nil,
+               !ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: text, target: target),
+               let bridge = asrBridge {
+                let seq = nextClipTranslateSeq
+                nextClipTranslateSeq -= 1
+                pendingClipTranslations[seq] = (0, text, .toPhone)
+                bridge.translate(seq: seq, text: text, context: "", targetLang: target.promptName, sourceLang: "")
+                return
+            }
+            mobile?.sendClipboardText(text: text)
+            appendLog("剪贴板已同步到手机: kind=text, chars=\(text.count), translated=false")
+        case .image(let snapshot, _):
+            Task { @MainActor [weak self] in
+                guard let converted = await Task.detached(priority: .utility, operation: {
+                    ClipboardRecencyTracker.pngData(from: snapshot)
+                }).value else { return }
+                guard let self, self.mobileMode, self.settings.syncClipboardToPhone else { return }
+                self.mobile?.sendClipboardImage(pngData: converted.data, width: converted.width, height: converted.height)
+                self.appendLog("剪贴板已同步到手机: kind=image, bytes=\(converted.data.count), size=\(converted.width)x\(converted.height)")
+            }
         }
-        inputResult = result.rawValue
-        mobileMessage = result.rawValue
-        mobile?.inputStatus(result.rawValue, text: displayText)
+    }
+
+    private func handlePhoneClipboardText(id: Int64, raw: String, skipTranslation: Bool = false) {
+        let text = raw.count > 16_000 ? String(raw.prefix(16_000)) + "…" : raw
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let target = settings.targetLanguage
+        if !skipTranslation,
+           settings.translateSyncedClipboard,
+           settings.translationBackend == .localHyMT,
+           currentLoadedMTModelId != nil,
+           !ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: text, target: target),
+           let bridge = asrBridge {
+            let seq = nextClipTranslateSeq
+            nextClipTranslateSeq -= 1
+            pendingClipTranslations[seq] = (id, text, .toMac)
+            bridge.translate(seq: seq, text: text, context: "", targetLang: target.promptName, sourceLang: "")
+            return
+        }
+        let result = voiceInput.insertClipboardText(text)
+        appendLog("已接收手机剪贴板: \(result.rawValue), kind=text, chars=\(text.count), translated=\(skipTranslation)")
+    }
+
+    private func handlePhoneClipboardImage(url: URL, byteCount: Int) {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return }
+        let result = voiceInput.insertClipboardImage(data)
+        appendLog("已接收手机剪贴板: \(result.rawValue), kind=image, bytes=\(byteCount > 0 ? byteCount : data.count)")
+    }
+
+    private func finishClipboardTranslation(_ seq: Int, _ translated: String) {
+        guard let pending = pendingClipTranslations.removeValue(forKey: seq) else { return }
+        let original = pending.text
+        let trimmed = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalText = trimmed.isEmpty || trimmed == original ? original : Glossary(settings.glossary).apply(trimmed)
+        let didTranslate = finalText != original
+        if pending.target == .toMac {
+            let result = voiceInput.insertClipboardText(finalText)
+            if didTranslate && pending.id > 0 {
+                mobile?.updateClipboardItem(id: pending.id, text: finalText, original: original, translated: true)
+            }
+            appendLog("已接收手机剪贴板: \(result.rawValue), kind=text, chars=\(finalText.count), translated=\(didTranslate)")
+            return
+        }
+        guard mobileMode, settings.syncClipboardToPhone else { return }
+        mobile?.sendClipboardText(text: finalText, original: didTranslate ? original : nil, translated: didTranslate)
+        appendLog("剪贴板已同步到手机: kind=text, chars=\(finalText.count), translated=\(didTranslate)")
     }
 
     private func finishTranslation(_ seq: Int, _ value: String, _ ms: Int, warning: String? = nil) {
@@ -1139,8 +1495,9 @@ final class SubtitleCoordinator: ObservableObject {
                         targetName, model, value)
         }
         if owner == .phoneDictation {
+            if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { integrity.translationFallback = true }
             let rawText = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            commitDictationResult(output, text: rawText, translatedText: value.isEmpty ? rawText : value, segment: active.segment, mtMs: ms)
+            stageDictationResult(output, text: rawText, translatedText: value.isEmpty ? rawText : value, segment: active.segment, mtMs: ms)
             return
         }
         if relevant(output) { publish(output, active.segment, value, ms, warning, owner: owner) }
@@ -1197,6 +1554,8 @@ final class SubtitleCoordinator: ObservableObject {
             return "未获得辅助功能权限，已复制到剪贴板（重编或更新应用后请在系统设置重新勾选 SubPulse）"
         case "no_focused_element", "not_editable", "control_disabled":
             return "当前光标不在输入框内，已复制到剪贴板，可按 ⌘V 粘贴"
+        case "image_combo_not_editable":
+            return "当前光标不在输入框内，已保留剪贴板图片，请先点进输入框后再说"
         case "secure_field":
             return "检测到密码框，已跳过输入与复制"
         case "insert_failed":

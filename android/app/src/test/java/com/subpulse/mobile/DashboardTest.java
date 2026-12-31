@@ -14,6 +14,65 @@ import org.robolectric.annotation.GraphicsMode;
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk=35)
 public class DashboardTest {
+    @Test public void horizontalGesturesAreDeliberateAndReversible() {
+        for (int h : new int[]{125, 176, 426, 620}) {
+            assertEquals(HoldAction.INPUT, HoldAction.at(0, 0, h, HoldAction.INPUT));
+            assertEquals(HoldAction.INPUT, HoldAction.at(0, h, h, HoldAction.INPUT));
+            assertEquals(HoldAction.INPUT, HoldAction.at(.25f*h, 0, h, HoldAction.INPUT));
+            assertEquals(HoldAction.INPUT, HoldAction.at(-.25f*h, 0, h, HoldAction.INPUT));
+            assertEquals(HoldAction.CANCEL, HoldAction.at(-.45f*h, 0, h, HoldAction.INPUT));
+            assertEquals(HoldAction.RETURN, HoldAction.at(.45f*h, 0, h, HoldAction.INPUT));
+            assertEquals(HoldAction.RETURN, HoldAction.at(.32f*h, 0, h, HoldAction.RETURN));
+            assertEquals(HoldAction.INPUT, HoldAction.at(.32f*h, 0, h, HoldAction.INPUT));
+            assertEquals(HoldAction.INPUT, HoldAction.at(0, 0, h, HoldAction.CANCEL));
+            assertEquals(HoldAction.INPUT, HoldAction.at(0, 0, h, HoldAction.RETURN));
+        }
+        for (HoldAction action : HoldAction.values()) {
+            assertEquals(HoldAction.CANCEL, HoldAction.release(true, 1200, action));
+            assertEquals(HoldAction.CANCEL, HoldAction.release(false, 100, action));
+            assertEquals(action, HoldAction.release(false, 1200, action));
+        }
+        assertEquals("finish", CaptionService.finishCommand(false, true));
+        assertEquals("finish", CaptionService.finishCommand(true, false));
+        assertEquals("finish_return", CaptionService.finishCommand(true, true));
+    }
+
+    @Test @Config(qualifiers="w360dp-h792dp-port-xxhdpi")
+    public void touchSequenceForwardsOnlyTheSelectedRelease() {
+        var context = org.robolectric.RuntimeEnvironment.getApplication();
+        org.robolectric.shadows.ShadowApplication app = org.robolectric.shadow.api.Shadow.extract(context);
+        app.grantPermissions(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.POST_NOTIFICATIONS);
+        var prefs = context.getSharedPreferences("mobile", 0);
+        prefs.edit().putString("mode", "INPUT").putString("pair", "subpulse://192.168.1.2:49832/"
+            + "a".repeat(64) + "/v2_" + "B".repeat(43)).commit();
+        try (var controller = Robolectric.buildActivity(MainActivity.class).create()) {
+            MainActivity a = controller.get();
+            a.holdButton.layout(0, 0, 840, 420);
+            for (int dx : new int[]{-270, 270, 0, 1, 2}) {
+                touch(a, MotionEvent.ACTION_DOWN, 420, 210);
+                assertEquals("INPUT", app.getNextStartedService().getStringExtra("mode"));
+                org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(600));
+                if (dx == 1 || dx == 2) touch(a, MotionEvent.ACTION_MOVE, 690, 56);
+                int x = Math.abs(dx) > 2 ? 420 + dx : 420;
+                int y = Math.abs(dx) > 2 ? 56 : 210;
+                touch(a, MotionEvent.ACTION_MOVE, x, y);
+                assertNull(app.getNextStartedService());
+                touch(a, dx == 2 ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP, x, y);
+                var intent = app.getNextStartedService();
+                assertEquals(dx < 0 || dx == 2 ? "cancel" : "stop", intent.getAction());
+                assertEquals(dx == 270, intent.getBooleanExtra("pressReturn", false));
+                assertNull(app.getNextStartedService());
+            }
+        }
+    }
+
+    private void touch(MainActivity a, int action, float x, float y) {
+        long now = android.os.SystemClock.uptimeMillis();
+        MotionEvent event = MotionEvent.obtain(now, now, action, x, y, 0);
+        try { assertTrue(a.holdButton.dispatchTouchEvent(event)); }
+        finally { event.recycle(); }
+    }
+
     private void check(boolean expectFit) {
         try (var controller=Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity=controller.get();
@@ -56,9 +115,10 @@ public class DashboardTest {
     }
     @Test @Config(qualifiers="w360dp-h792dp-port-xxhdpi")
     public void inputAndCaptionsAreSeparate() {
-        assertArrayEquals(new CaptureMode[]{CaptureMode.SYSTEM,CaptureMode.INPUT},CaptureMode.values());
+        assertArrayEquals(new CaptureMode[]{CaptureMode.SYSTEM,CaptureMode.INPUT,CaptureMode.CLIPBOARD},CaptureMode.values());
         assertEquals("audio",CaptureMode.SYSTEM.endpoint);
         assertEquals("dictation",CaptureMode.INPUT.endpoint);
+        assertEquals("clipboard",CaptureMode.CLIPBOARD.endpoint);
         try (var controller=Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity a=controller.get();
             for (CaptureMode m : CaptureMode.values()) {
@@ -68,8 +128,9 @@ public class DashboardTest {
                 assertEquals(m==CaptureMode.INPUT, a.inputZone.getVisibility()==View.VISIBLE);
                 assertEquals(m==CaptureMode.INPUT, a.inputStatusCard.getVisibility()==View.VISIBLE);
                 assertEquals(m==CaptureMode.INPUT, a.inputGuide.getVisibility()==View.VISIBLE);
-                assertEquals(m!=CaptureMode.INPUT, a.options.getVisibility()==View.VISIBLE);
+                assertEquals(m==CaptureMode.SYSTEM, a.options.getVisibility()==View.VISIBLE);
                 assertEquals(m==CaptureMode.SYSTEM, a.systemActions.getVisibility()==View.VISIBLE);
+                assertEquals(m==CaptureMode.CLIPBOARD, a.clipboardZone.getVisibility()==View.VISIBLE);
                 if (m==CaptureMode.INPUT) {
                     assertNotNull(a.holdButton);
                     a.capture();
@@ -82,20 +143,155 @@ public class DashboardTest {
         }
     }
     @Test
+    public void clipboardStoreKeepsLatestTen() {
+        var ctx = org.robolectric.RuntimeEnvironment.getApplication();
+        ClipboardStore store = new ClipboardStore(ctx);
+        store.clear();
+        java.util.List<ClipboardStore.Item> batch = new java.util.ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            batch.add(new ClipboardStore.Item(i, "text", "item-" + i, "", false, 0, 0, 0, 1700000000L + i));
+        }
+        assertTrue(store.merge(batch, 12));
+        var kept = store.list();
+        assertEquals(10, kept.size());
+        assertEquals(12, kept.get(0).id);
+        assertEquals(3, kept.get(9).id);
+        assertEquals(12, store.lastId());
+        // Duplicate merge is ignored.
+        assertFalse(store.merge(java.util.List.of(batch.get(11)), 12));
+        // Phone source and pushed-signature dedup persist cleanly.
+        ClipboardStore.Item phoneItem = new ClipboardStore.Item(13, "text", "phone", "from phone", "", false, 0, 0, 0, 1700000013L);
+        assertTrue(store.merge(java.util.List.of(phoneItem), 13));
+        assertTrue(store.list().get(0).isFromPhone());
+        // Out-of-order earlier host item after a phone push is still merged in timestamp order.
+        ClipboardStore.Item earlierHost = new ClipboardStore.Item(12, "text", "mac", "translated", "orig", true, 0, 0, 0, 1700000012L);
+        assertTrue(store.merge(java.util.List.of(earlierHost), 12));
+        assertEquals(13, store.list().get(0).id);
+        assertEquals(12, store.list().get(1).id);
+        assertTrue(store.list().get(1).translated);
+        // In-place update from host replaces untranslated phone item with translated text.
+        ClipboardStore.Item updatedPhone = new ClipboardStore.Item(13, "text", "phone", "translated phone", "from phone", true, 0, 0, 0, 1700000013L);
+        assertTrue(store.merge(java.util.List.of(updatedPhone), 13));
+        assertEquals("translated phone", store.list().get(0).text);
+        assertEquals("from phone", store.list().get(0).original);
+        assertTrue(store.list().get(0).translated);
+        String sig = ClipboardStore.sha256("from phone");
+        store.setLastPushedSig(sig);
+        assertEquals(sig, store.lastPushedSig());
+        store.clear();
+        assertTrue(store.list().isEmpty());
+    }
+    @Test
+    public void deltaRetainsTranslationsAndRespectsClear() {
+        var store = new ClipboardStore(org.robolectric.RuntimeEnvironment.getApplication());
+        var old = new ClipboardStore.Item(81, "text", "old", "", false, 0, 0, 0, 1);
+        var translated = new ClipboardStore.Item(81, "text", "新", "old", true, 0, 0, 0, 1);
+        assertTrue(store.mergeDelta(java.util.List.of(old), 81, "a", 1));
+        assertTrue(store.mergeDelta(java.util.List.of(translated), 81, "a", 2));
+        assertTrue(store.listRequest().contains("\"since\":2"));
+        store.clear();
+        assertFalse(store.mergeDelta(java.util.List.of(translated), 81, "a", 3));
+        assertTrue(store.list().isEmpty());
+        var next = new ClipboardStore.Item(82, "text", "next", "", false, 0, 0, 0, 2);
+        assertTrue(store.mergeDelta(java.util.List.of(next), 82, "b", 1));
+        assertEquals(82, store.list().get(0).id);
+    }
+
+    @Test
+    public void platformTracksCurrentComputerAndSurvivesReconnect() throws Exception {
+        var prefs = org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("mobile", 0);
+        var raw = new org.json.JSONObject().put("app","subpulse").put("version",2)
+            .put("host","192.168.0.25").put("port",49832).put("pin","a".repeat(64));
+        var legacy = Pairing.fromDiscoveryJson(raw.toString(), prefs, "");
+        assertEquals(HostPlatform.UNKNOWN, legacy.platform);
+        assertEquals("信任这台电脑？", legacy.platform.trustTitle());
+        try (var controller = Robolectric.buildActivity(MainActivity.class).create()) {
+            var screen = controller.get();
+            String[][] examples = {{"macos", "Mac"}, {"Windows", "Windows"}, {"linux", "Linux"},
+                {"unknown", "电脑"}, {"custom text", "电脑"}};
+            for (String[] example : examples) {
+                String label = example[1];
+                var device = Pairing.fromDiscoveryJson(raw.put("platform", example[0]).toString(), prefs, legacy.pin);
+                assertEquals(label, device.platform.label);
+                assertTrue(device.platform.trustTitle().contains(label));
+                assertTrue(device.platform.pending("ABC12345").contains(label));
+                assertTrue(device.platform.approvalHint().contains(label));
+                assertTrue(device.platform.checkCodeHint().contains(label));
+                assertEquals(legacy.code(), device.code());
+                assertEquals(legacy.toUri(), device.toUri());
+                device.save(prefs);
+                assertEquals(device.platform, Pairing.saved(prefs).platform);
+                assertEquals(device.platform, device.withHost("192.168.0.31").platform);
+                screen.update.run();
+                assertEquals(label + " · 局域网自动连接", screen.cardLabel.getText().toString());
+                screen.ui.removeCallbacks(screen.update);
+            }
+        }
+        var mac = legacy.confirmedBy(new org.json.JSONObject().put("platform","macos"));
+        assertEquals(HostPlatform.MAC, mac.platform);
+        assertSame(mac, mac.confirmedBy(new org.json.JSONObject().put("type","ok")));
+        var windows = mac.confirmedBy(new org.json.JSONObject().put("platform","windows"));
+        assertEquals(HostPlatform.WINDOWS, windows.platform);
+        assertEquals(mac.toUri(), windows.toUri());
+    }
+
+    @Test
     public void pairingFromDiscoveryJson() {
         String pin = "a".repeat(64);
-        String token = "B".repeat(43);
-        String json = "{\"app\":\"subpulse\",\"host\":\"192.168.0.25\",\"port\":49832,\"pin\":\"" + pin + "\",\"token\":\"" + token + "\"}";
-        Pairing discovered = Pairing.fromDiscoveryJson(json);
+        var prefs = org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("discovery", 0);
+        String json = "{\"app\":\"subpulse\",\"version\":2,\"host\":\"192.168.0.25\",\"port\":49832,\"pin\":\"" + pin + "\"}";
+        Pairing discovered = Pairing.fromDiscoveryJson(json, prefs, "");
         assertNotNull(discovered);
         assertEquals("192.168.0.25", discovered.host);
         assertEquals(pin, discovered.pin);
-        assertEquals(token, discovered.token);
-        assertNull(Pairing.fromDiscoveryJson("{\"app\":\"other\",\"host\":\"192.168.0.25\",\"port\":49832,\"pin\":\"" + pin + "\",\"token\":\"" + token + "\"}"));
+        assertTrue(discovered.token.startsWith("v2_"));
+        assertEquals(8, discovered.code().length());
+        assertEquals(discovered.token, Pairing.fromDiscoveryJson(json, prefs, pin).token);
+        assertNull(Pairing.fromDiscoveryJson(json, prefs, "b".repeat(64)));
+        assertNull(Pairing.fromDiscoveryJson(json.replace("subpulse","other"), prefs, pin));
+        assertNull(Pairing.fromDiscoveryJson(json.replace("{", "{\"token\":\"legacy\","), prefs, pin));
+        String legacy = discovered.toUri().replace(discovered.token, "B".repeat(43));
+        prefs.edit().putString("pair", legacy).commit();
+        assertEquals(pin, Pairing.savedPin(prefs));
+        assertThrows(IllegalArgumentException.class, () -> new Pairing(legacy));
         assertFalse(Pairing.isValidPrivateHost("8.8.8.8"));
         assertTrue(Pairing.isValidPrivateHost("10.0.0.2"));
         assertTrue(Pairing.isValidPrivateHost("172.16.5.9"));
         assertFalse(Pairing.isValidPrivateHost("192.168.0.999"));
+    }
+    @Test
+    public void hapticWaveformsAndOutcomeClassification() {
+        long[][] timings = {
+            Haptics.PRESS_START_TIMINGS, Haptics.CANCEL_ENTER_TIMINGS, Haptics.CANCEL_EXIT_TIMINGS,
+            Haptics.RELEASE_SEND_TIMINGS, Haptics.RELEASE_CANCEL_TIMINGS,
+            Haptics.RESULT_INSERTED_TIMINGS, Haptics.RESULT_COPIED_TIMINGS,
+            Haptics.RESULT_WARNING_TIMINGS, Haptics.RESULT_ERROR_TIMINGS
+        };
+        int[][] amps = {
+            Haptics.PRESS_START_AMPS, Haptics.CANCEL_ENTER_AMPS, Haptics.CANCEL_EXIT_AMPS,
+            Haptics.RELEASE_SEND_AMPS, Haptics.RELEASE_CANCEL_AMPS,
+            Haptics.RESULT_INSERTED_AMPS, Haptics.RESULT_COPIED_AMPS,
+            Haptics.RESULT_WARNING_AMPS, Haptics.RESULT_ERROR_AMPS
+        };
+        for (int i = 0; i < timings.length; i++) {
+            assertEquals(timings[i].length, amps[i].length);
+            for (int a : amps[i]) assertTrue(a >= 0 && a <= 255);
+        }
+        assertEquals("inserted", Haptics.classifyOutcome("inserted", "anything"));
+        assertEquals("copied", Haptics.classifyOutcome("copied", "anything"));
+        assertEquals("failed", Haptics.classifyOutcome("", "1 句写入剪贴板失败"));
+        assertEquals("inserted", Haptics.classifyOutcome("", "已输入到 Mac"));
+        assertEquals("copied", Haptics.classifyOutcome("", "已复制到 Mac 剪贴板"));
+        assertEquals("protected", Haptics.classifyOutcome("", "密码框已跳过"));
+        assertEquals("protected", Haptics.classifyOutcome("", "未识别到语音"));
+    }
+    @Test @Config(qualifiers="w360dp-h792dp-port-xxhdpi")
+    public void keepsScreenAwakeWhileOpen() {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            int flags = a.getWindow().getAttributes().flags;
+            assertTrue((flags & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0);
+        }
     }
     @Test @Config(qualifiers="w320dp-h640dp-port-xhdpi") public void small(){check(true);}
     @Test @Config(qualifiers="w360dp-h720dp-port-xxhdpi") public void medium(){check(true);}

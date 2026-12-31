@@ -9,7 +9,6 @@ import android.media.*;
 import android.media.projection.*;
 import android.os.*;
 import android.provider.Settings;
-import java.util.ArrayDeque;
 import okhttp3.*;
 import okio.ByteString;
 import org.json.JSONObject;
@@ -37,9 +36,10 @@ public class CaptionService extends Service {
     private SharedPreferences prefs;
     private volatile WebSocket socket;
     private int retries, lastID;
-    private boolean finalized, stopping, discoveredThisRun, endWithError, pendingFinish;
-    private final ArrayDeque<byte[]> preBuffer = new ArrayDeque<>();
-    private static final int MAX_PRE_FRAMES = 32;
+    private boolean finalized, stopping, discoveredThisRun, endWithError, resultHapticPlayed;
+    private volatile boolean pendingFinish;
+    private boolean requestReturn, supportsReturn, supportsBatchLength;
+    private final HeldRecording recording = new HeldRecording();
     private CaptionOverlay overlay;
     private volatile long lastSound, lastVoice;
     private long lastUpdate;
@@ -48,14 +48,14 @@ public class CaptionService extends Service {
     private Notification notification() {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), flags);
-        PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, CaptionService.class).setAction("stop"), flags);
+        PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, CaptionService.class).setAction(mode == CaptureMode.INPUT ? "cancel" : "stop"), flags);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL);
         if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         return builder.setSmallIcon(R.drawable.ic_notify)
             .setColor(MainActivity.TEAL).setContentTitle("SubPulse · " + mode.title)
             .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
             .setContentText(status).setContentIntent(open)
-            .addAction(new Notification.Action.Builder(null, mode == CaptureMode.INPUT ? "结束输入" : "停止翻译", stop).build()).build();
+            .addAction(new Notification.Action.Builder(null, mode == CaptureMode.INPUT ? "取消录音" : "停止翻译", stop).build()).build();
     }
 
     private void report(String message) {
@@ -65,9 +65,10 @@ public class CaptionService extends Service {
     }
 
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent == null ? "stop" : intent.getAction();
+        String action = intent == null ? "cancel" : intent.getAction();
         if ("cancel".equals(action)) {
             if (mode == CaptureMode.INPUT) {
+                resultHapticPlayed = true;
                 inputPhase = "idle";
                 if (inputFeedback == null || inputFeedback.isEmpty()) inputFeedback = "已取消本次输入";
                 stop("已取消", false, "ready");
@@ -76,8 +77,11 @@ public class CaptionService extends Service {
             }
             return START_NOT_STICKY;
         }
-        if (intent == null || "stop".equals(action)) {
-            if (mode == CaptureMode.INPUT && running && !finishing) {
+        if (stopping) return START_NOT_STICKY;
+        if ("stop".equals(action)) {
+            if (mode == CaptureMode.INPUT && running && (finishing || pendingFinish)) return START_NOT_STICKY;
+            if (mode == CaptureMode.INPUT && running) {
+                requestReturn = intent.getBooleanExtra("pressReturn", false);
                 if (connected && socket != null) {
                     finishInput();
                 } else {
@@ -88,7 +92,7 @@ public class CaptionService extends Service {
                     try { if (recorder != null) recorder.stop(); } catch (Exception ignored) {}
                     report("正在发送语音…");
                     ui.postDelayed(() -> {
-                        if (pendingFinish && running && !finishing) {
+                        if (pendingFinish && running && !finishing && !stopping) {
                             inputFeedback = "连接超时，未发送";
                             stop("连接超时", true, "error");
                         }
@@ -104,14 +108,15 @@ public class CaptionService extends Service {
             mode = CaptureMode.from(intent.getStringExtra("mode"));
             NotificationManager nm = getSystemService(NotificationManager.class);
             nm.createNotificationChannel(new NotificationChannel(CHANNEL, "实时翻译与语音输入", NotificationManager.IMPORTANCE_LOW));
-            status = "正在连接 Mac…";
+            status = "正在连接电脑…";
             connState = "connecting";
             discoveredThisRun = false;
+            requestReturn = supportsReturn = false;
             endWithError = false;
             pendingFinish = false;
+            resultHapticPlayed = false;
             audioSilent = false;
             micLevel = 0f;
-            synchronized (preBuffer) { preBuffer.clear(); }
             if (mode == CaptureMode.INPUT) {
                 inputPhase = "connecting";
                 inputFeedback = "";
@@ -126,7 +131,7 @@ public class CaptionService extends Service {
             String savedPair = prefs.getString("pair", "");
             if (!savedPair.isEmpty()) {
                 try {
-                    pair = new Pairing(savedPair);
+                    pair = Pairing.saved(prefs);
                     client = pair.client();
                 } catch (Exception ignored) {
                     pair = null;
@@ -135,6 +140,10 @@ public class CaptionService extends Service {
             } else {
                 pair = null;
                 client = null;
+            }
+            if (pair == null || client == null) {
+                stop(HostPlatform.saved(prefs).approvalHint(), true, "denied");
+                return START_NOT_STICKY;
             }
             if (mode == CaptureMode.SYSTEM && !Settings.canDrawOverlays(this)) throw new IllegalStateException();
             if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -166,10 +175,12 @@ public class CaptionService extends Service {
             if (mode == CaptureMode.SYSTEM) overlay = new CaptionOverlay(this, prefs);
             stream = new Thread(this::streamAudio, "SubPulse-PCM");
             stream.start();
-            if (pair != null && client != null) {
-                connect();
-            } else {
-                tryRediscoverThenRetry();
+            connect();
+            if (mode == CaptureMode.INPUT) {
+                ui.postDelayed(() -> {
+                    if (running && !stopping && !pendingFinish && !finishing)
+                        report("录音即将达到 5 分钟，请松开发送");
+                }, 280000);
             }
         } catch (Exception e) {
             android.util.Log.e("SubPulse", "capture setup: " + e.getClass().getSimpleName() + " " + e.getMessage());
@@ -180,11 +191,11 @@ public class CaptionService extends Service {
 
     private void streamAudio() {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
-        byte[] block = new byte[1280];
+        byte[] block = new byte[mode == CaptureMode.INPUT ? 320 : 1280];
         int n = 0;
         while (running && !finishing && !Thread.currentThread().isInterrupted()) {
             int r = recorder.read(block, n, block.length - n, AudioRecord.READ_BLOCKING);
-            if (!running || finishing) return;
+            if (!running || finishing || pendingFinish) return;
             if (r < 0) { ui.post(() -> stop("音频流已中断，请重新开始", true, "error")); return; }
             n += r;
             if (n != block.length) continue;
@@ -197,33 +208,34 @@ public class CaptionService extends Service {
                 if (abs > peak) peak = abs;
                 sumSq += (double) s * s;
             }
-            float rms = (float) Math.sqrt(sumSq / 640.0) / 32768f;
+            float rms = (float) Math.sqrt(sumSq / (block.length / 2.0)) / 32768f;
             float norm = Math.min(1f, rms * 10f);
             micLevel = norm > micLevel ? norm : (micLevel * 0.72f + norm * 0.28f);
 
-            WebSocket ws = socket;
-            if (!connected || ws == null) {
-                if (mode == CaptureMode.INPUT && !pendingFinish) {
-                    if (norm > 0.08f) lastVoice = SystemClock.elapsedRealtime();
-                    inputPhase = (SystemClock.elapsedRealtime() - lastVoice < 480) ? "speaking" : "listening";
-                    synchronized (preBuffer) {
-                        if (preBuffer.size() >= MAX_PRE_FRAMES) preBuffer.pollFirst();
-                        preBuffer.addLast(block.clone());
-                    }
+            if (mode == CaptureMode.INPUT) {
+                if (!recording.append(block, block.length)) {
+                    ui.post(() -> {
+                        if (!stopping && !finishing && !pendingFinish) {
+                            inputFeedback = "录音超过 5 分钟，本次未发送";
+                            stop(inputFeedback, true, "error");
+                        }
+                    });
+                    return;
                 }
+                long now = SystemClock.elapsedRealtime();
+                if (norm > 0.08f) lastVoice = now;
+                if (!finishing && !pendingFinish)
+                    inputPhase = now - lastVoice < 480 ? "speaking" : "listening";
                 continue;
             }
-            if (ws.queueSize() > 16000) { ws.cancel(); continue; }
             synchronized (this) {
-                if (finishing || ws != socket) continue;
-                ws.send(ByteString.of(block));
+                WebSocket ws = socket;
+                if (!running || finishing || pendingFinish || !connected || ws == null) continue;
+                long limit = 16000L;
+                if (ws.queueSize() > limit || !ws.send(ByteString.of(block))) { ws.cancel(); continue; }
             }
             long now = SystemClock.elapsedRealtime();
             if (peak > 65) lastSound = now;
-            if (mode == CaptureMode.INPUT) {
-                if (norm > 0.08f) lastVoice = now;
-                inputPhase = (now - lastVoice < 480) ? "speaking" : "listening";
-            }
             boolean silent = now - lastSound > 7000;
             audioSilent = silent;
             if (silent != quiet && now - lastUpdate > 1200) {
@@ -238,15 +250,28 @@ public class CaptionService extends Service {
         }
     }
 
-    // Stop the microphone first, then let the Mac commit the last partial utterance.
+    // The final control message follows all audio chunks in WebSocket order.
+    static String finishCommand(boolean requestReturn, boolean supportsReturn) {
+        return requestReturn && supportsReturn ? "finish_return" : "finish";
+    }
+
     private synchronized void finishInput() {
-        if (finishing) return;
+        if (finishing || stopping) return;
         finishing = true;
         micLevel = 0f;
         inputPhase = "processing";
         try { recorder.stop(); } catch (Exception ignored) {}
-        report("正在处理最后一句…");
-        if (!socket.send("finish")) {
+        report("正在发送整段语音…");
+        WebSocket ws = socket;
+        final int bytes;
+        final boolean sent;
+        synchronized (recording) {
+            bytes = recording.byteCount();
+            String command = finishCommand(requestReturn, supportsReturn);
+            if (supportsBatchLength) command += ":" + bytes;
+            sent = ws != null && recording.release(ws::send) && ws.send(command);
+        }
+        if (!sent) {
             inputFeedback = "连接中断，最后一句可能未输入";
             stop("连接中断，最后一句可能未输入", true, "error");
             return;
@@ -254,7 +279,7 @@ public class CaptionService extends Service {
         ui.postDelayed(() -> {
             inputFeedback = "等待超时，请检查最后一句";
             stop("等待超时，请检查最后一句", true, "error");
-        }, 12000);
+        }, 60000L + (supportsBatchLength ? bytes / 64000L * 1000L : 0));
     }
 
     private void connect() {
@@ -264,11 +289,13 @@ public class CaptionService extends Service {
             public void onOpen(WebSocket ws, Response r) { ws.send(pair.token); }
             public void onMessage(WebSocket ws, String text) {
                 ui.post(() -> {
-                    if (ws != socket || !running) return;
+                    if (ws != socket || !running || stopping) return;
                     try {
                         JSONObject obj = new JSONObject(text);
                         String type = obj.optString("type");
                         if ("ready".equals(type)) {
+                            supportsBatchLength = obj.optBoolean("supportsBatchLength", false);
+                            supportsReturn = obj.optBoolean("supportsReturn", false);
                             retries = 0;
                             lastID = 0;
                             finalized = false;
@@ -276,14 +303,18 @@ public class CaptionService extends Service {
                             lastVoice = 0;
                             quiet = false;
                             audioSilent = false;
+                            if (mode == CaptureMode.INPUT) {
+                                if (!obj.optBoolean("supportsBatch", false)) {
+                                    inputFeedback = "请更新电脑端后再使用语音输入";
+                                    stop(inputFeedback, true, "error");
+                                    return;
+                                }
+                                // Control only: keep the target, authorization and volume ducking live.
+                                if (!ws.send("hold")) { ws.cancel(); return; }
+                            }
                             connected = true;
                             connState = "connected";
                             if (mode == CaptureMode.INPUT) {
-                                synchronized (preBuffer) {
-                                    while (!preBuffer.isEmpty()) {
-                                        ws.send(ByteString.of(preBuffer.pollFirst()));
-                                    }
-                                }
                                 if (pendingFinish) {
                                     pendingFinish = false;
                                     finishInput();
@@ -291,14 +322,20 @@ public class CaptionService extends Service {
                                 }
                                 inputPhase = "listening";
                             }
-                            report("已连接 · " + pair.host);
-                            if (overlay != null) overlay.show("", "已连接 Mac，等待声音", false);
+                            report(mode == CaptureMode.INPUT ? "本地录音中，松开后发送" : "已连接 · " + pair.host);
+                            if (overlay != null) overlay.show("", "已连接电脑，等待声音", false);
                         } else if (mode == CaptureMode.INPUT && "finished".equals(type)) {
                             String msg = obj.getString("message");
+                            if (requestReturn && !supportsReturn) msg += " · 电脑端暂不支持回车";
                             String echoed = obj.optString("text", "");
+                            String outcome = obj.optString("outcome", "");
                             inputFeedback = msg;
                             if (!echoed.isEmpty()) inputText = echoed;
                             inputPhase = "done";
+                            if (!resultHapticPlayed) {
+                                resultHapticPlayed = true;
+                                Haptics.playOutcome(CaptionService.this, outcome, msg);
+                            }
                             stop(msg, false, "ready");
                         } else if (mode == CaptureMode.INPUT && "input".equals(type)) {
                             String msg = obj.getString("message");
@@ -328,27 +365,27 @@ public class CaptionService extends Service {
 
     private void tryRediscoverThenRetry() {
         discoveredThisRun = true;
-        final String lastHost = pair != null ? pair.host : prefs.getString("host", "");
+        final String savedPin = pair.pin;
         new Thread(() -> {
-            Pairing found = Pairing.discover(lastHost, 2000);
+            Pairing found = Pairing.discover(prefs, 2000, false);
             ui.post(() -> {
                 if (!running) return;
-                if (found != null) {
+                if (found != null && savedPin.equals(found.pin)) {
                     try {
                         OkHttpClient nextClient = found.client();
                         if (client != null) { client.dispatcher().cancelAll(); client.connectionPool().evictAll(); }
                         pair = found;
                         client = nextClient;
-                        prefs.edit().putString("pair", found.toUri()).putString("host", found.host).apply();
+                        found.save(prefs);
                         retries = 0;
-                        report("已自动找到 Mac · " + found.host);
+                        report("已自动找到电脑 · " + found.host);
                         connect();
                         return;
                     } catch (Exception ignored) {}
                 }
                 if (mode == CaptureMode.INPUT) {
-                    inputFeedback = "未在局域网找到 Mac";
-                    stop("未找到 Mac，请确认同一 Wi-Fi 且电脑已打开 SubPulse", true, "error");
+                    inputFeedback = "未在局域网找到电脑";
+                    stop("未找到电脑，请确认同一 Wi-Fi 且电脑已打开 SubPulse", true, "error");
                 } else {
                     scheduleReconnect();
                 }
@@ -358,12 +395,12 @@ public class CaptionService extends Service {
 
     private void scheduleReconnect() {
         if (retries >= 12) {
-            stop("无法连接，请检查 Mac 手机服务", true, "error");
+            stop("无法连接，请检查电脑端手机服务", true, "error");
             return;
         }
         int delay = Math.min(8, 1 << Math.min(3, retries++));
         connState = "reconnecting";
-        report("未找到 Mac · " + delay + " 秒后重试");
+        report("未找到电脑 · " + delay + " 秒后重试");
         ui.postDelayed(() -> {
             if (!running) return;
             if (pair == null || client == null) tryRediscoverThenRetry();
@@ -374,26 +411,28 @@ public class CaptionService extends Service {
     private void lost(WebSocket ws, int code) {
         ui.post(() -> {
             if (!running || ws != socket) return;
+            boolean wasConnected = connected;
             socket = null;
             connected = false;
             micLevel = 0f;
-            if (code == 4004) { stop("请先在 Mac 开启「允许手机语音输入」", true, "permission_error"); return; }
+            if (code == 4005) { stop(pair.platform.approvalHint(), true, "denied"); return; }
+            if (code == 4004) { stop("请先在电脑端开启手机服务", true, "permission_error"); return; }
             if (finishing) {
                 inputFeedback = "连接中断，最后一句可能未输入";
                 stop("连接中断，最后一句可能未输入", true, "error");
                 return;
             }
-            if (code == 4002) { stop("Mac 正在为另一台手机提供字幕", true, "busy"); return; }
-            if ((code == 0 || code == 4001) && !discoveredThisRun) {
+            if (code == 4002) { stop("电脑正在为另一台手机提供字幕", true, "busy"); return; }
+            if ((!wasConnected || mode != CaptureMode.INPUT) && (code == 0 || code == 4001) && !discoveredThisRun) {
                 connState = "connecting";
-                report("正在局域网查找 Mac…");
+                report("正在局域网查找电脑…");
                 tryRediscoverThenRetry();
                 return;
             }
-            if (code == 4001) { stop("连接校验失败，请确认 Mac 版本一致", true, "error"); return; }
+            if (code == 4001) { stop("连接校验失败，请确认两端版本一致", true, "error"); return; }
             if (mode == CaptureMode.INPUT) {
                 inputFeedback = "语音输入已中断，请重新开始";
-                stop("语音输入已中断，请检查 Mac 连接后重新开始", true, "error");
+                stop("语音输入已中断，请检查连接后重新开始", true, "error");
                 return;
             }
             scheduleReconnect();
@@ -403,7 +442,12 @@ public class CaptionService extends Service {
     private void stop(String message, boolean error, String nextConnState) {
         if (stopping) return;
         stopping = true;
+        recording.discard();
         endWithError = error;
+        if (error && mode == CaptureMode.INPUT && !resultHapticPlayed) {
+            resultHapticPlayed = true;
+            Haptics.resultError(this);
+        }
         connState = nextConnState;
         status = message;
         stopSelf();
@@ -416,7 +460,7 @@ public class CaptionService extends Service {
         pendingFinish = false;
         micLevel = 0f;
         audioSilent = false;
-        synchronized (preBuffer) { preBuffer.clear(); }
+        recording.discard();
         if (!stopping) {
             status = "已停止";
             connState = "idle";

@@ -1,5 +1,6 @@
 package com.subpulse.mobile;
 
+import android.content.SharedPreferences;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
@@ -18,15 +19,38 @@ final class Pairing {
     private static final String PRIVATE_HOST_RE = "(10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.)[0-9.]+";
 
     final String host, token, pin;
+    final HostPlatform platform;
+
     Pairing(String value) {
+        this(value, HostPlatform.UNKNOWN);
+    }
+
+    private Pairing(String value, HostPlatform platform) {
+        this.platform = platform;
         URI uri = URI.create(value);
         host = uri.getHost();
         if (!"subpulse".equals(uri.getScheme()) || host == null || uri.getPort() != PORT ||
             !isValidPrivateHost(host) ||
-            !uri.getPath().matches("/[a-f0-9]{64}/[a-zA-Z0-9_-]{43}")) throw new IllegalArgumentException();
+            !uri.getPath().matches("/[a-f0-9]{64}/v2_[a-zA-Z0-9_-]{43}")) throw new IllegalArgumentException();
         String[] fields = uri.getPath().split("/");
         pin = fields[1];
         token = fields[2];
+    }
+
+    static Pairing saved(SharedPreferences prefs) {
+        return new Pairing(prefs.getString("pair", ""), HostPlatform.saved(prefs));
+    }
+
+    void save(SharedPreferences prefs) {
+        prefs.edit().putString("pair", toUri()).putString("host", host)
+            .putString("platform", platform.id).apply();
+    }
+
+    Pairing confirmedBy(JSONObject reply) {
+        // Prefer the pinned TLS reply. Older hosts may only advertise a platform during discovery.
+        if (!reply.has("platform")) return this;
+        HostPlatform actual = HostPlatform.parse(reply.optString("platform"));
+        return actual == platform ? this : new Pairing(toUri(), actual);
     }
 
     static boolean isValidPrivateHost(String candidate) {
@@ -40,16 +64,47 @@ final class Pairing {
         return true;
     }
 
-    static Pairing fromDiscoveryJson(String raw) {
+    static String savedPin(SharedPreferences prefs) {
+        // Keep the pinned certificate across the upgrade, discard the old shared credential.
+        try {
+            String path = URI.create(prefs.getString("pair", "")).getPath();
+            String pin = path.split("/")[1];
+            if (pin.matches("[a-f0-9]{64}")) return pin;
+        } catch (RuntimeException ignored) {}
+        return "";
+    }
+
+    private static synchronized String credential(SharedPreferences prefs, String pin) {
+        String key = "device_" + pin;
+        String saved = prefs.getString(key, "");
+        if (saved.matches("v2_[a-zA-Z0-9_-]{43}")) return saved;
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        String value = "v2_" + Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+        if (!prefs.edit().putString(key, value).commit()) throw new IllegalStateException();
+        return value;
+    }
+
+    String code() {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest((pin + token).getBytes(StandardCharsets.US_ASCII));
+            return String.format(Locale.US, "%02X%02X%02X%02X", digest[0], digest[1], digest[2], digest[3]);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    static Pairing fromDiscoveryJson(String raw, SharedPreferences prefs, String requiredPin) {
         try {
             JSONObject obj = new JSONObject(raw);
             if (!"subpulse".equals(obj.optString("app"))) return null;
             String host = obj.optString("host");
             int port = obj.optInt("port", PORT);
-            String pin = obj.optString("pin");
-            String token = obj.optString("token");
-            if (port != PORT || !isValidPrivateHost(host) || pin.isEmpty() || token.isEmpty()) return null;
-            return new Pairing("subpulse://" + host + ":" + PORT + "/" + pin.toLowerCase(Locale.US) + "/" + token);
+            String pin = obj.optString("pin").toLowerCase(Locale.US);
+            if (obj.optInt("version") != 2 || obj.has("token") || port != PORT || !isValidPrivateHost(host)
+                || !pin.matches("[a-f0-9]{64}") || (!requiredPin.isEmpty() && !requiredPin.equals(pin))) return null;
+            return new Pairing("subpulse://" + host + ":" + PORT + "/" + pin + "/" + credential(prefs, pin),
+                HostPlatform.parse(obj.optString("platform")));
         } catch (Exception e) {
             return null;
         }
@@ -58,7 +113,7 @@ final class Pairing {
     Pairing withHost(String newHost) {
         String trimmed = newHost == null ? "" : newHost.trim();
         if (!isValidPrivateHost(trimmed)) throw new IllegalArgumentException("无效的局域网 IP");
-        return new Pairing("subpulse://" + trimmed + ":" + PORT + "/" + pin + "/" + token);
+        return new Pairing("subpulse://" + trimmed + ":" + PORT + "/" + pin + "/" + token, platform);
     }
 
     String toUri() {
@@ -66,7 +121,9 @@ final class Pairing {
     }
 
     /** Zero-config LAN discovery: tries cached host unicast plus subnet/global broadcasts. */
-    static Pairing discover(String lastHost, int timeoutMs) {
+    static Pairing discover(SharedPreferences prefs, int timeoutMs, boolean manual) {
+        String lastHost = prefs.getString("host", "");
+        String requiredPin = manual ? "" : savedPin(prefs);
         byte[] probe = DISCOVERY_MAGIC.getBytes(StandardCharsets.US_ASCII);
         try (DatagramSocket socket = new DatagramSocket()) {
             socket.setBroadcast(true);
@@ -103,14 +160,14 @@ final class Pairing {
                     break;
                 }
                 String raw = new String(packet.getData(), packet.getOffset(), packet.getLength(), StandardCharsets.UTF_8);
-                Pairing discovered = fromDiscoveryJson(raw);
-                if (discovered != null) return discovered;
+                Pairing discovered = fromDiscoveryJson(raw, prefs, requiredPin);
+                if (discovered != null && discovered.host.equals(packet.getAddress().getHostAddress())) return discovered;
             }
         } catch (Exception ignored) {}
         return null;
     }
 
-    // Pin the TLS session to the discovered Mac's SHA-256 certificate fingerprint.
+    // Pin the TLS session to the discovered computer's SHA-256 certificate fingerprint.
     private boolean matches(X509Certificate certificate) {
         try {
             certificate.checkValidity();
@@ -131,7 +188,7 @@ final class Pairing {
                 throw new CertificateException();
             }
             public void checkServerTrusted(X509Certificate[] chain, String auth) throws CertificateException {
-                if (chain == null || chain.length != 1 || !matches(chain[0])) throw new CertificateException("Unpaired Mac");
+                if (chain == null || chain.length != 1 || !matches(chain[0])) throw new CertificateException("Unpaired host");
             }
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
         };
@@ -147,7 +204,13 @@ final class Pairing {
     }
 
     WebSocket connect(OkHttpClient client, String path, WebSocketListener listener) {
+        return connect(client, path, listener, false);
+    }
+
+    WebSocket connect(OkHttpClient client, String path, WebSocketListener listener, boolean manual) {
         String endpoint = "https://" + host + ":" + PORT + "/" + path;
-        return client.newWebSocket(new Request.Builder().url(endpoint).build(), listener);
+        return client.newWebSocket(new Request.Builder().url(endpoint)
+            .header("X-Device", android.os.Build.MODEL.replaceAll("[^a-zA-Z0-9_. -]", ""))
+            .header("X-Request", manual ? "1" : "0").build(), listener);
     }
 }

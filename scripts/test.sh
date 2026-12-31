@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build
 swiftc -D PIPELINE_TESTS -swift-version 6 -target arm64-apple-macos14.0 -parse-as-library \
-  Sources/SubPulse/{Models,MobileBridge,VoiceInput,ModelDownload,VoiceDetector,SpeechPipeline,SettingsStore,AudioCaptureService,ASRBridge,TranslationService,SubtitleCoordinator}.swift \
+  -framework CoreAudio -framework AudioToolbox \
+  Sources/SubPulse/{Models,MobileBridge,VoiceInput,DictationExtras,ModelDownload,VoiceDetector,Dictation,DictationText,SpeechPipeline,SettingsStore,AudioCaptureService,ASRBridge,TranslationService,SubtitleCoordinator}.swift \
   Tests/PipelineTests.swift -o .build/PipelineTests
 if [[ "${1:-}" == "--demo" && -z "${SUBPULSE_TEST_MODEL:-}" ]]; then
   export SUBPULSE_TEST_MODEL="$(defaults read com.subpulse.mac model 2>/dev/null || true)"
@@ -13,5 +14,10 @@ if [[ "${1:-}" == "--fixture" ]]; then
   mkdir -p "$SUBPULSE_TEST_RUNTIME/bin"
   ln -sfn "$PWD/engine/.venv/bin/python" "$SUBPULSE_TEST_RUNTIME/bin/python3.13"
   cp Tests/download_fixture.py "$SUBPULSE_TEST_RUNTIME/model_cache.py"
+fi
+if [[ "${1:-}" == "--mobile" ]]; then
+  export SUBPULSE_PAIRING_DIR="$(mktemp -d "$PWD/.build/mobile-test.XXXXXX")"
+  export SUBPULSE_TEST_DEVICE="$(python3 -c 'import secrets; print("v2_"+secrets.token_urlsafe(32))')"
+  trap 'python3 -c "import os, shutil; shutil.rmtree(os.environ[\"SUBPULSE_PAIRING_DIR\"])"' EXIT
 fi
 HF_HUB_OFFLINE=1 .build/PipelineTests "$@"

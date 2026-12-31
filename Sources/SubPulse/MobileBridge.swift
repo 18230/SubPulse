@@ -1,6 +1,5 @@
 import Foundation
 import AppKit
-import CoreImage
 import Darwin
 
 @MainActor
@@ -8,14 +7,50 @@ final class MobileBridge {
     private var process: Process?
     private var pending = Data()
     private var connection = 0
+    private var lastClipID: Int64 = 0
+    private let clipsDirectory: URL = {
+        #if PIPELINE_TESTS
+        if let root = ProcessInfo.processInfo.environment["SUBPULSE_PAIRING_DIR"] {
+            return URL(fileURLWithPath: root).appendingPathComponent("clips")
+        }
+        #endif
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/SubPulse/Pairing/clips")
+    }()
     private let writer = DispatchQueue(label: "com.subpulse.mobile.send")
     private var input: FileHandle?
-    var onReady: ((NSImage) -> Void)?
+    struct Device: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let ip: String
+        var code: String { id.prefix(8).uppercased() }
+
+        init?(_ data: [String: Any]) {
+            guard let id = data["id"] as? String, id.count == 64,
+                  let name = data["name"] as? String, let ip = data["ip"] as? String else { return nil }
+            self.id = id
+            self.name = name
+            self.ip = ip
+        }
+    }
+
+    var onReady: (() -> Void)?
+    var onDevices: (([Device], [Device]) -> Void)?
+
+    func decide(_ device: Device, action: String) {
+        write(["type": "device", "id": device.id, "action": action])
+    }
+
     enum Mode: String { case system, mic, dictation }
     var onSeen: ((String) -> Void)?
     var onConnection: ((Mode?) -> Void)?
-    var onFinish: (() -> Void)?
+    var onFinish: ((Bool) -> Void)?
     var onAudio: ((AudioFrame) -> Void)?
+    var onClipPushText: ((Int64, String) -> Void)?
+    var onClipPushImage: ((URL, Int) -> Void)?
+    var onClipDeliverText: ((String, Bool) -> Void)?
+    var onClipPin: ((String, String) -> Void)?
+    var onClipUnpin: (() -> Void)?
     var onFailure: ((String) -> Void)?
 
     static var addresses: [String] {
@@ -73,30 +108,62 @@ final class MobileBridge {
                   let kind = obj["event"] as? String else { continue }
             switch kind {
             case "listening":
-                guard let value = obj["qr"] as? String,
-                      let filter = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data(value.utf8), "inputCorrectionLevel":"M"]),
-                      let code = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)),
-                      let image = CIContext().createCGImage(code, from: code.extent) else {
-                    onFailure?("无法生成配对二维码"); return
-                }
-                onReady?(NSImage(cgImage: image, size: code.extent.size))
+                onReady?()
+            case "devices":
+                let requests = (obj["pending"] as? [[String: Any]] ?? []).compactMap(Device.init)
+                let trusted = (obj["trusted"] as? [[String: Any]] ?? []).compactMap(Device.init)
+                onDevices?(requests, trusted)
             case "seen":
                 onSeen?(obj["peer"] as? String ?? "")
             case "connected":
                 connection = obj["session"] as? Int ?? 0
                 onConnection?(Mode(rawValue: obj["mode"] as? String ?? "system"))
             case "finish":
-                if connection != 0, obj["session"] as? Int == connection { onFinish?() }
+                if connection != 0, obj["session"] as? Int == connection {
+                    onFinish?(obj["pressReturn"] as? Bool ?? false)
+                }
             case "disconnected":
                 connection = 0
                 onConnection?(nil)
             case "pcm":
-                guard connection != 0, let b64 = obj["data"] as? String,
-                      let bytes = Data(base64Encoded: b64), bytes.count == 1280 else { continue }
+                guard connection != 0, obj["session"] as? Int == connection,
+                      let b64 = obj["data"] as? String, let bytes = Data(base64Encoded: b64),
+                      !bytes.isEmpty, bytes.count <= 32000, bytes.count.isMultiple(of: 2) else { continue }
                 let samples = bytes.withUnsafeBytes { ptr in
                     ptr.bindMemory(to: Int16.self).map { Float($0) / 32768 }
                 }
                 onAudio?(AudioFrame(samples))
+            case "clip_push":
+                let kind = obj["kind"] as? String ?? ""
+                if kind == "text", let text = obj["text"] as? String, !text.isEmpty {
+                    let cid = (obj["id"] as? NSNumber)?.int64Value ?? 0
+                    onClipPushText?(cid, text)
+                } else if kind == "image", let path = obj["path"] as? String {
+                    let fileURL = URL(fileURLWithPath: path).standardizedFileURL
+                    let allowedDir = clipsDirectory.standardizedFileURL.path
+                    if fileURL.deletingLastPathComponent().path == allowedDir,
+                       fileURL.pathExtension.lowercased() == "png" {
+                        onClipPushImage?(fileURL, obj["bytes"] as? Int ?? 0)
+                    }
+                }
+            case "clip_deliver":
+                let kind = obj["kind"] as? String ?? ""
+                if kind == "text", let text = obj["text"] as? String, !text.isEmpty {
+                    onClipDeliverText?(text, obj["translated"] as? Bool ?? false)
+                } else if kind == "image", let path = obj["path"] as? String {
+                    let fileURL = URL(fileURLWithPath: path).standardizedFileURL
+                    let allowedDir = clipsDirectory.standardizedFileURL.path
+                    if fileURL.deletingLastPathComponent().path == allowedDir,
+                       fileURL.pathExtension.lowercased() == "png" {
+                        onClipPushImage?(fileURL, obj["bytes"] as? Int ?? 0)
+                    }
+                }
+            case "clip_pin":
+                if let text = obj["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    onClipPin?(text, obj["original"] as? String ?? "")
+                }
+            case "clip_unpin":
+                onClipUnpin?()
             case "error": onFailure?(obj["message"] as? String ?? "手机服务异常")
             default: break
             }
@@ -114,11 +181,70 @@ final class MobileBridge {
         write(["type":"allowInput", "enabled":enabled])
     }
 
-    func inputStatus(_ message: String, text: String? = nil, done: Bool = false) {
+    func inputStatus(_ message: String, text: String? = nil, outcome: String? = nil, done: Bool = false) {
         guard connection > 0 else { return }
         var payload: [String: Any] = ["type": done ? "finished" : "input", "session": connection, "message": message]
         if let text, !text.isEmpty { payload["text"] = text }
+        if let outcome, !outcome.isEmpty { payload["outcome"] = outcome }
         write(payload)
+    }
+
+    private func nextClipID() -> Int64 {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        lastClipID = max(nowMs, lastClipID + 1)
+        return lastClipID
+    }
+
+    func sendClipboardText(text: String, original: String? = nil, translated: Bool = false) {
+        guard process != nil else { return }
+        let id = nextClipID()
+        let safeText = text.count > 16_000 ? String(text.prefix(16_000)) + "…" : text
+        var payload: [String: Any] = [
+            "type": "clip", "id": id, "kind": "text",
+            "text": safeText, "translated": translated,
+            "ts": Int(Date().timeIntervalSince1970)
+        ]
+        if let original, !original.isEmpty, original != text {
+            payload["original"] = original.count > 16_000 ? String(original.prefix(16_000)) + "…" : original
+        }
+        write(payload)
+    }
+
+    func updateClipboardItem(id: Int64, text: String, original: String, translated: Bool) {
+        guard process != nil, id > 0 else { return }
+        let safeText = text.count > 16_000 ? String(text.prefix(16_000)) + "…" : text
+        let safeOrig = original.count > 16_000 ? String(original.prefix(16_000)) + "…" : original
+        write([
+            "type": "clip_update",
+            "id": id,
+            "text": safeText,
+            "original": safeOrig,
+            "translated": translated,
+        ])
+    }
+
+    func sendClipboardImage(pngData: Data, width: Int, height: Int) {
+        guard let input, process != nil, !pngData.isEmpty, pngData.count <= 10 * 1024 * 1024 else { return }
+        let id = nextClipID()
+        let dir = clipsDirectory
+        let fileURL = dir.appendingPathComponent("\(id).png")
+        let ts = Int(Date().timeIntervalSince1970)
+        writer.async {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try pngData.write(to: fileURL, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+                let payload: [String: Any] = [
+                    "type": "clip", "id": id, "kind": "image",
+                    "path": fileURL.path, "mime": "image/png",
+                    "bytes": pngData.count, "width": width, "height": height, "ts": ts
+                ]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                try input.write(contentsOf: data + Data([10]))
+            } catch {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
     }
 
     private func write(_ event: [String:Any]) {
@@ -132,5 +258,13 @@ final class MobileBridge {
         try? input?.close()
         input = nil
         if let old, old.isRunning { old.terminate() }
+        let dir = clipsDirectory
+        writer.async {
+            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for f in files where f.pathExtension.lowercased() == "png" {
+                    try? FileManager.default.removeItem(at: f)
+                }
+            }
+        }
     }
 }

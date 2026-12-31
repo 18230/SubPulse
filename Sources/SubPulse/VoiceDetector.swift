@@ -6,8 +6,9 @@ final class VoiceDetector {
     private let process = Process()
     private let input = Pipe(), output = Pipe()
     private let writer = DispatchQueue(label: "com.subpulse.vad")
-    private var pending: [Float] = []
+    private var pending: ArraySlice<Float> = []
     private var submitted = 0
+    var hasPendingFrames: Bool { submitted > 0 && !stopped }
     private var stopped = false
     var onFrame: ((AudioFrame, Double) -> Void)?
     var onFailure: (() -> Void)?
@@ -29,12 +30,13 @@ final class VoiceDetector {
         }
     }
 
-    func push(_ samples: [Float]) {
+    func push(_ samples: [Float], dictation: Bool = false) {
         pending.append(contentsOf: samples)
-        if pending.count > 48000 { fail(); return }
+        if pending.count > (dictation ? 300 * 16000 : 48000) { fail(); return }
         let count = (pending.count - submitted) / 512 * 512
         guard count > 0 else { return }
-        let data = pending[submitted..<(submitted + count)].withUnsafeBytes { Data($0) }
+        let start = pending.startIndex + submitted
+        let data = pending[start..<(start + count)].withUnsafeBytes { Data($0) }
         submitted += count
         let handle = input.fileHandleForWriting
         writer.async { [weak self] in
@@ -62,6 +64,6 @@ final class VoiceDetector {
         output.fileHandleForReading.readabilityHandler = nil
         if process.isRunning { process.terminate() }
         defer { pending = [] }
-        return pending
+        return Array(pending)
     }
 }

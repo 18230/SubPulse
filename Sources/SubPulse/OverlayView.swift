@@ -164,6 +164,17 @@ struct OverlayView: View {
         .overlay(alignment: .topTrailing) {
             // Compact icon-only controls inside top-right corner on hover
             HStack(spacing: 3) {
+                if coordinator.pinnedLine != nil {
+                    Button(action: { coordinator.unpinOverlay() }) {
+                        Image(systemName: "pin.slash")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 20, height: 20)
+                            .background(Color.black.opacity(0.45), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("取消置顶内容")
+                }
+
                 Button(action: onOpenHistory) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.system(size: 10, weight: .medium))

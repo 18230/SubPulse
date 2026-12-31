@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.VIBRATE"/>
     <application android:allowBackup="false" android:dataExtractionRules="@xml/backup_rules" android:usesCleartextTraffic="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar" android:label="SubPulse"
         android:icon="@drawable/pulse">
@@ -17,5 +18,7 @@
             </intent-filter>
         </activity>
         <service android:name=".CaptionService" android:exported="false" android:foregroundServiceType="mediaProjection|microphone"/>
+        <provider android:name=".ClipFileProvider" android:authorities="com.subpulse.mobile.clips"
+            android:exported="false" android:grantUriPermissions="true"/>
     </application>
 </manifest>

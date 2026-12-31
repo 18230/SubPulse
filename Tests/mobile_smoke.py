@@ -1,6 +1,7 @@
 """Run while the local --mobile test coordinator is listening (no phone connected)."""
 import asyncio
 import json
+import os
 import ssl
 import sys
 import wave
@@ -9,7 +10,7 @@ from pathlib import Path
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-creds = json.loads((Path.home() / "Library/Application Support/SubPulse/Pairing/mobile.json").read_text())
+creds = json.loads((Path(os.environ["SUBPULSE_PAIRING_DIR"]) / "mobile.json").read_text())
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 context.load_verify_locations(cadata=creds["cert"])
 context.check_hostname = False
@@ -25,11 +26,21 @@ async def main():
             raise AssertionError("missing authentication")
         except ConnectionClosed as e:
             assert e.rcvd.code == 4001
+    for _ in range(20):
+        async with connect(url + "/check", ssl=context, proxy=None) as ws:
+            await ws.send(os.environ["SUBPULSE_TEST_DEVICE"])
+            result = json.loads(await ws.recv())["type"]
+            if result == "ok":
+                break
+            assert result == "pending"
+        await asyncio.sleep(0.1)
+    else:
+        raise AssertionError("device approval timed out")
     async with connect(url + ("/microphone" if "--mic" in sys.argv else "/audio"), ssl=context, proxy=None) as ws:
-        await ws.send(creds["token"])
+        await ws.send(os.environ["SUBPULSE_TEST_DEVICE"])
         assert json.loads(await ws.recv())["type"] == "ready"
         async with connect(url + "/audio", ssl=context, proxy=None) as other:
-            await other.send(creds["token"])
+            await other.send(os.environ["SUBPULSE_TEST_DEVICE"])
             try:
                 await other.recv()
                 raise AssertionError("missing session isolation")
@@ -57,7 +68,7 @@ async def main():
     for bad_frame in (b"short", "unexpected"):
         await asyncio.sleep(.2)
         async with connect(url + "/audio", ssl=context, proxy=None) as ws:
-            await ws.send(creds["token"])
+            await ws.send(os.environ["SUBPULSE_TEST_DEVICE"])
             assert json.loads(await ws.recv())["type"] == "ready"
             await ws.send(bad_frame)
             try:

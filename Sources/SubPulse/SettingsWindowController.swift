@@ -6,23 +6,29 @@ struct SettingsView: View {
     @ObservedObject var settings: SettingsStore
 
     var body: some View {
-        TabView {
+        TabView(selection: $coordinator.selectedSettingsTab) {
             cacheTab
+                .tag(0)
                 .tabItem { Label("模型管理", systemImage: "internaldrive") }
 
             mobileTab
+                .tag(1)
                 .tabItem { Label("手机连接", systemImage: "iphone.radiowaves.left.and.right") }
 
             engineTab
+                .tag(2)
                 .tabItem { Label("引擎与音频", systemImage: "waveform") }
 
             translationTab
+                .tag(3)
                 .tabItem { Label("翻译与术语", systemImage: "globe") }
 
             appearanceTab
+                .tag(4)
                 .tabItem { Label("悬浮条样式", systemImage: "captions.bubble") }
 
             diagnosticsTab
+                .tag(5)
                 .tabItem { Label("状态与测试", systemImage: "wrench.and.screwdriver") }
         }
         .frame(width: 620, height: 530)
@@ -136,6 +142,22 @@ struct SettingsView: View {
 
     private var mobileTab: some View {
         Form {
+            if !coordinator.pendingDevices.isEmpty {
+                Section("设备授权") {
+                    Text("请核对手机显示的编号。允许后，此设备可使用实时翻译、语音输入和剪贴板同步。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(coordinator.pendingDevices) { device in
+                        HStack {
+                            Text(verbatim: device.name + " · " + device.ip)
+                            Text(device.code).monospaced().bold()
+                            Spacer()
+                            Button("拒绝") { coordinator.decideDevice(device, action: "deny") }
+                            Button("允许") { coordinator.decideDevice(device, action: "allow") }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
+                }
+            }
             Section("局域网连接") {
                 LabeledContent("服务状态") {
                     HStack(spacing: 6) {
@@ -163,6 +185,22 @@ struct SettingsView: View {
                 ))
                 .help("开启后局域网手机自动连接并支持实时翻译与语音输入，下次启动会记住此状态。")
                 .disabled(!coordinator.mobileMode && (coordinator.preparingModels || coordinator.starting || coordinator.demoRunning || coordinator.mobileHost.isEmpty))
+            }
+
+            if coordinator.mobileReady {
+                Section("已授权设备") {
+                    if coordinator.trustedDevices.isEmpty {
+                        Text("打开手机上的 SubPulse，在这里确认首次连接。").foregroundStyle(.secondary)
+                    }
+                    ForEach(coordinator.trustedDevices) { device in
+                        HStack {
+                            Text(verbatim: device.name)
+                            Text(device.code).monospaced().foregroundStyle(.secondary)
+                            Spacer()
+                            Button("撤销授权", role: .destructive) { coordinator.decideDevice(device, action: "revoke") }
+                        }
+                    }
+                }
             }
 
             Section("字幕与权限") {
@@ -200,6 +238,35 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                Toggle("说话时自动压低 Mac 音量", isOn: $settings.duckVolumeWhileDictating)
+                    .help("手机按住语音输入期间临时降低系统输出音量，松手或断开后平滑恢复。")
+
+                Toggle("语音附带剪贴板", isOn: $settings.clipboardVoiceCombo)
+                    .help("开启后，开始说话前 15 秒内在 Mac 上复制的文字或图片会随语音一起输入。")
+
+                Toggle("电脑剪贴板同步到手机（最新 10 条）", isOn: $settings.syncClipboardToPhone)
+                    .help("开启后，在电脑上复制的文字与图片会自动同步到手机端「剪贴板」选项卡，供随时查看、复制或保存图片。")
+
+                Toggle("同步剪贴板时自动翻译（仅文本）", isOn: $settings.translateSyncedClipboard)
+                    .help("开启后，电脑与手机互相发送的文本会按全局目标语言在本地翻译；图片不翻译，同语种自动跳过。手机发回电脑时，有输入框直接输入，否则写入剪贴板。")
+
+                Picker("语音标点", selection: $settings.dictationPunctuation) {
+                    ForEach(DictationPunctuation.allCases, id: \.self) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .help("简洁标点省略末尾句号，保留问号和感叹号。只影响语音输入。")
+
+                Toggle("数字格式化", isOn: $settings.formatDictationNumbers)
+                    .help("将明确的中文数字、日期、时间和金额转成阿拉伯数字，例如下午三点半转为下午3:30。")
+
+                Toggle("口语整理", isOn: $settings.cleanDictationFillers)
+                    .help("去除句子中独立的嗯、呃等停顿词，保留单独的回应和引用内容。")
+
+                Toggle("语音输入时自动翻译", isOn: $settings.translateVoiceInput)
+                    .help("开启后，手机语音输入会使用本地模型翻译为目标语言。关闭后只输入识别出的原文。")
             }
 
             Section("实时状态") {
@@ -210,13 +277,10 @@ struct SettingsView: View {
                         ProgressView(value: Double(coordinator.audioLevel)).frame(width: 220)
                     }
                 } else {
-                    Text("同一局域网下的手机打开 SubPulse App 即可自动发现并连接，无需扫码或手动填 IP。")
+                    Text("同一局域网下，手机会自动发现电脑，首次连接时在电脑端授权即可。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text("安全提示：免扫码模式默认允许同局域网手机连接与输入，建议仅在可信家庭 Wi-Fi 下使用；公共网络请关闭「开启手机服务」。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -290,7 +354,7 @@ struct SettingsView: View {
                         Text(opt.displayName).tag(opt)
                     }
                 }
-                Text("全局生效：电脑视频字幕、手机视频字幕与手机语音输入统一翻译为此语言；识别语言与目标语言相同时自动跳过翻译。")
+                Text("电脑和手机字幕使用此目标语言。手机语音输入开启自动翻译后也使用此语言。同语种自动跳过翻译。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 

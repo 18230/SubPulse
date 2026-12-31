@@ -1,9 +1,122 @@
 import Foundation
 import AppKit
+import CoreAudio
+import CryptoKit
 
 @main
 struct PipelineTests {
+    @MainActor static func testMobileTranslationPreferences() {
+        let defaults = UserDefaults.standard
+        let keys = ["translateVoiceInput", "translateSyncedClipboard", "dictationPunctuation", "formatDictationNumbers", "cleanDictationFillers"]
+        let previous = keys.map { defaults.object(forKey: $0) }
+        defer {
+            for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) }
+        }
+        for key in keys { defaults.removeObject(forKey: key) }
+        let settings = SettingsStore()
+        precondition(!settings.translateVoiceInput && !settings.translateSyncedClipboard)
+        precondition(settings.dictationPunctuation == .concise)
+        precondition(settings.formatDictationNumbers && !settings.cleanDictationFillers)
+        settings.formatDictationNumbers = false
+        settings.cleanDictationFillers = true
+        precondition(!SettingsStore().formatDictationNumbers && SettingsStore().cleanDictationFillers)
+        settings.dictationPunctuation = .none
+        precondition(SettingsStore().dictationPunctuation == .none)
+        settings.translateVoiceInput = true
+        let voiceOnly = SettingsStore()
+        precondition(voiceOnly.translateVoiceInput && !voiceOnly.translateSyncedClipboard)
+        voiceOnly.translateVoiceInput = false
+        voiceOnly.translateSyncedClipboard = true
+        let clipboardOnly = SettingsStore()
+        precondition(!clipboardOnly.translateVoiceInput && clipboardOnly.translateSyncedClipboard)
+        print("PASS: mobile translation defaults off, independent toggles and saved choices")
+    }
+
+    static func testHeldSpeech() {
+        let voice = AudioFrame(Array(repeating: 0.05, count: 512))
+        let silence = AudioFrame(Array(repeating: 0, count: 512))
+        for gap in [0, 16, 90, 200, 1200, 8000] {
+            var buffer = DictationBuffer()
+            for _ in 0..<12 { precondition(buffer.push(voice, probability: 0.93) == nil) }
+            for _ in 0..<gap { precondition(buffer.push(silence, probability: 0) == nil) }
+            for _ in 0..<12 { precondition(buffer.push(voice, probability: 0.93) == nil) }
+            let final = buffer.flush()!
+            precondition(final.samples.count <= 24 * 512 + 3840 && final.samples.filter { $0 > 0 }.count == 24 * 512)
+            precondition(buffer.flush() == nil)
+        }
+        var noise = DictationBuffer()
+        for _ in 0..<100 { precondition(noise.push(voice, probability: 0.1) == nil) }
+        _ = noise.push(voice, probability: 0.99)
+        precondition(noise.flush() == nil)
+        for _ in 0..<8 { _ = noise.push(voice, probability: nil) }
+        precondition(noise.flush() != nil)
+        let simple = DictationPunctuation.concise
+        precondition(simple.format("我想让你。帮我优化一下，这个项目。") == "我想让你帮我优化一下这个项目")
+        precondition(simple.format("今天有时间吗？我想和你聊聊。") == "今天有时间吗？我想和你聊聊")
+        precondition(simple.format("真的？") == "真的？" && simple.format("好！") == "好！")
+        precondition(simple.format("。！") == "")
+        precondition(DictationPunctuation.smart.format("你好。") == "你好。")
+        precondition(DictationPunctuation.none.format("版本 0.9.11，时间 12:30。") == "版本 0.9.11时间 12:30")
+        print("PASS: adaptive pauses through 256s, transient noise, short speech and punctuation")
+    }
+
+    static func testDictationEditing() {
+        func clean(_ input: String) -> String {
+            DictationText.prepare(input, numbers: true, fillers: true)
+        }
+        let cases = [
+            ("一千二百三十四", "1234"),
+            ("嗯，那个，我想，呃，明天去。", "我想，明天去。"),
+            ("准备好文档。呃。第二件事。", "准备好文档。第二件事。"),
+            ("你好。呃。呃。下一句。", "你好。下一句。"),
+            ("呃……我再想想。", "我再想想。"),
+            ("呃。额……呃... 继续说。", "继续说。"),
+            ("先停一下……我再想想。", "先停一下……我再想想。"),
+            ("他说“呃。呃。下一句。”", "他说“呃。呃。下一句。”"),
+            ("呃……", "呃……"),
+            ("嗯……我再想想。", "嗯……我再想想。"),
+            ("去吗？嗯。明天呢？", "去吗？嗯。明天呢？"),
+            ("嗯。", "嗯。"), ("那个文件放在桌面。", "那个文件放在桌面。"),
+            ("他说“嗯，三十元”。", "他说“嗯，三十元”。"),
+            ("二零二六年十二月三十一日，下午三点零五分", "2026年12月31日，下午3:05"),
+            ("明天上午十点半，一共一千二百三十四元。", "明天上午10:30，一共1234元。"),
+            ("下午三点一刻，百分之十二点五", "下午3:15，12.5%"),
+            ("编号零零三四，电话一三八零零一三八零零零", "编号0034，电话13800138000"),
+            ("费用两百元，耗时二十分钟", "费用200元，耗时20分钟"),
+            ("星期三一起出发，一心一意，预算一千二", "星期三一起出发，一心一意，预算一千二"),
+            ("版本 0.9.12，时间 12:30，金额 3.50", "版本 0.9.12，时间 12:30，金额 3.50")
+        ]
+        for (raw, expected) in cases {
+            let value = clean(raw)
+            precondition(value == expected && clean(value) == value, "\(raw) => \(value)")
+            precondition(DictationText.prepare(raw, numbers: false, fillers: false) == raw)
+        }
+        precondition(DictationText.prepare("嗯，三十元", numbers: true, fillers: false) == "嗯，30元")
+        precondition(DictationText.prepare("呃。呃……继续。", numbers: true, fillers: false) == "呃。呃……继续。")
+        precondition(DictationText.prepare("呃。呃……继续。", numbers: false, fillers: true) == "继续。")
+        precondition(DictationText.prepare("嗯，三十元", numbers: false, fillers: true) == "三十元")
+        precondition(DictationPunctuation.smart.format("请把。这个，项目发给我") == "请把这个项目发给我。")
+        precondition(DictationPunctuation.concise.format("可以吗。明天见，。") == "可以吗？明天见")
+        precondition(DictationPunctuation.concise.format("这个问题解决了吗") == "这个问题解决了吗？")
+        precondition(DictationPunctuation.none.format("时间3:30，增长12.5%。") == "时间3:30增长12.5%")
+        precondition(DictationPunctuation.smart.format("这是第一句。明天再见。") == "这是第一句。明天再见。")
+        var tracker = DictationIntegrity()
+        for id in [1,2,3] { tracker.expect(id) }
+        precondition(tracker.accept(1, text:"第一段") && !tracker.complete)
+        var lost = tracker, empty = tracker, duplicate = tracker
+        precondition(!lost.accept(3, text:"第三段") && !lost.complete)
+        precondition(!empty.accept(2, text:"。") && !empty.complete)
+        precondition(!duplicate.accept(1, text:"第一段") && !duplicate.complete)
+        precondition(tracker.accept(2, text:"第二段") && tracker.accept(3, text:"第三段") && tracker.complete)
+        tracker.translationFallback = true
+        precondition(!tracker.complete)
+        print("PASS: complete ordered dictation, missing/failed segments, Chinese numbers, fillers, punctuation")
+    }
+
     @MainActor static func main() async throws {
+        testMobileTranslationPreferences()
+        testHeldSpeech()
+        testDictationEditing()
         let scratch = NSPasteboard.withUniqueName()
         defer { scratch.releaseGlobally() }
         var target: String?
@@ -104,6 +217,15 @@ struct PipelineTests {
         precondition(queue.hasFinal && queue.finish(2))
         precondition(queue.take(seq: 3)?.start == b.start && queue.active?.segment.isFinal == true)
         precondition(queue.finish(3) && queue.take(seq: 4) == nil)
+        queue.offer(a)
+        _ = queue.take(seq: 5)
+        queue.offer(b)
+        var resumed = queue.suspended()
+        precondition(!resumed.finish(5) && resumed.take(seq: 6)?.start == a.start)
+        precondition(resumed.finish(6) && resumed.take(seq: 7)?.start == b.start)
+        for _ in 0..<SpeechQueue.maxPendingFinals { precondition(resumed.offer(a)) }
+        precondition(!resumed.offer(b))
+        print("PASS: queue isolation, replay and bounds")
         print("PASS: onset, silence, sample clock, forced cut, tail flush, newest draft, final priority, stale response")
         var history: [SubtitleEntry] = []
         func entry(_ segment: SpeechSegment) -> SubtitleEntry {
@@ -139,6 +261,168 @@ struct PipelineTests {
         precondition(TargetLanguageOption.cantonese.matches(detectedLanguage: "Cantonese", text: "唔该"))
         precondition(!TargetLanguageOption.cantonese.matches(detectedLanguage: "Chinese", text: "谢谢"))
         print("PASS: global target language matching and skip rules")
+
+        // Clipboard + voice combo tracker & multiline preservation.
+        let comboBoard = NSPasteboard.withUniqueName()
+        defer { comboBoard.releaseGlobally() }
+        comboBoard.clearContents()
+        precondition(comboBoard.setString("stale-before-launch", forType: .string))
+        var fakeNow = Date(timeIntervalSince1970: 1_000)
+        let tracker = ClipboardRecencyTracker(board: comboBoard, windowSeconds: 15, maxChars: 20, now: { fakeNow })
+        precondition(tracker.recentText() == nil)
+        comboBoard.clearContents()
+        precondition(comboBoard.setString("line1\n\nline2", forType: .string))
+        precondition(tracker.recentText() == "line1\n\nline2")
+        // Internal writes (temp paste + restore) must not refresh recency or drop the user copy.
+        fakeNow = Date(timeIntervalSince1970: 1_010)
+        comboBoard.clearContents()
+        precondition(comboBoard.setString("temp-paste", forType: .string))
+        tracker.markInternalWrite(comboBoard.changeCount)
+        precondition(tracker.recentText() == "line1\n\nline2")
+        // Expires after window.
+        fakeNow = Date(timeIntervalSince1970: 1_016)
+        precondition(tracker.recentText() == nil)
+        // Concealed (password manager) copy clears recency and is ignored.
+        fakeNow = Date(timeIntervalSince1970: 1_020)
+        let secretItem = NSPasteboardItem()
+        secretItem.setString("hunter2", forType: .string)
+        secretItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        comboBoard.clearContents()
+        precondition(comboBoard.writeObjects([secretItem]))
+        precondition(tracker.recentText() == nil)
+        // Formatting, identical skip, and truncation.
+        let combined = ClipboardRecencyTracker.combine(speech: "看看这段", clipboard: "line1\n\nline2")
+        precondition(combined == "看看这段\n\n> line1\n>\n> line2")
+        precondition(ClipboardRecencyTracker.combine(speech: "hello", clipboard: "hello") == "hello")
+        precondition(ClipboardRecencyTracker.combine(speech: "ask", clipboard: String(repeating: "a", count: 30), maxChars: 10) == "ask\n\n> aaaaaaaaaa…")
+        var multiOut = ""
+        let multiInput = VoiceInput(board: comboBoard, insert: { s in multiOut = s; return .inserted })
+        precondition(multiInput.commit(combined, id: 1, preserveNewlines: true) == .inserted && multiOut == combined)
+        precondition(multiInput.commit("a\nb", id: 2, preserveNewlines: false) == .inserted && multiOut == "a b")
+        print("PASS: clipboard+voice combo recency, concealed skip, and multiline commit")
+
+        // Image clipboard detection, rich-text priority, Finder fileURL image detection, and image->text paste order (no newline).
+        let imgBoard = NSPasteboard.withUniqueName()
+        defer { imgBoard.releaseGlobally() }
+        let fakePng = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02])
+        var imgNow = Date(timeIntervalSince1970: 2_000)
+        let imgTracker = ClipboardRecencyTracker(board: imgBoard, windowSeconds: 15, now: { imgNow })
+        // Pure PNG screenshot copy -> detected as .image.
+        let pngItem = NSPasteboardItem()
+        pngItem.setData(fakePng, forType: .png)
+        imgBoard.clearContents()
+        precondition(imgBoard.writeObjects([pngItem]))
+        guard case .image(let capturedSnap, let capturedBytes)? = imgTracker.recentItem() else {
+            preconditionFailure("Expected PNG clipboard to be detected as image")
+        }
+        precondition(capturedBytes == fakePng.count)
+        // Rich text carrying both string and TIFF preview -> stays .text.
+        imgNow = Date(timeIntervalSince1970: 2_002)
+        let richItem = NSPasteboardItem()
+        richItem.setString("rich text", forType: .string)
+        richItem.setData(Data([0x49, 0x49, 0x2A, 0x00]), forType: .tiff)
+        imgBoard.clearContents()
+        precondition(imgBoard.writeObjects([richItem]))
+        guard case .text(let richText)? = imgTracker.recentItem() else {
+            preconditionFailure("Expected rich text with TIFF preview to stay text")
+        }
+        precondition(richText == "rich text")
+        // Finder image fileURL (even with filename string) -> detected as .image.
+        imgNow = Date(timeIntervalSince1970: 2_004)
+        let finderItem = NSPasteboardItem()
+        finderItem.setString("file:///tmp/screenshot.png", forType: .fileURL)
+        finderItem.setString("screenshot.png", forType: .string)
+        imgBoard.clearContents()
+        precondition(imgBoard.writeObjects([finderItem]))
+        guard case .image? = imgTracker.recentItem() else {
+            preconditionFailure("Expected Finder image file URL to be detected as image")
+        }
+        // Image paste followed by spoken text with NO newline, then original clipboard restored.
+        let comboPasteBoard = NSPasteboard.withUniqueName()
+        defer { comboPasteBoard.releaseGlobally() }
+        let origClip = NSPasteboardItem()
+        origClip.setData(fakePng, forType: .png)
+        comboPasteBoard.clearContents()
+        precondition(comboPasteBoard.writeObjects([origClip]))
+        var sequenceLog: [String] = []
+        let imgPaster = VoiceInput(board: comboPasteBoard, pasteAction: { board in
+            let item = board.pasteboardItems?.first
+            if item?.data(forType: .png) == fakePng {
+                sequenceLog.append("IMAGE")
+            } else if let str = item?.string(forType: .string) {
+                sequenceLog.append("TEXT:\(str)")
+            }
+            return true
+        }, restoreDelayMs: 60)
+        precondition(imgPaster.pasteImageThenText(image: capturedSnap, text: "看看这张图", delayMs: 0))
+        precondition(sequenceLog == ["IMAGE", "TEXT:看看这张图"])
+        try await Task.sleep(for: .milliseconds(120))
+        precondition(comboPasteBoard.pasteboardItems?.first?.data(forType: .png) == fakePng)
+        // Reverse clipboard sync helpers: translation skip rules, onUserCopy callback, and PNG conversion.
+        precondition(ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: "https://github.com/18230/SubPulse", target: .simplifiedChinese))
+        precondition(ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: "123456", target: .english))
+        precondition(ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: "Hello world", target: .english))
+        precondition(!ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: "Hello world", target: .simplifiedChinese))
+        precondition(!ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: "今天天气真不错", target: .english))
+        var syncCallbackCount = 0
+        imgTracker.onUserCopy = { _ in syncCallbackCount += 1 }
+        imgBoard.clearContents()
+        precondition(imgBoard.setString("sync-me", forType: .string))
+        imgTracker.pollNow()
+        precondition(syncCallbackCount == 1)
+        // Internal write must NOT trigger onUserCopy.
+        imgBoard.clearContents()
+        precondition(imgBoard.setString("internal-paste", forType: .string))
+        imgTracker.markInternalWrite(imgBoard.changeCount)
+        imgTracker.pollNow()
+        precondition(syncCallbackCount == 1)
+        // insertClipboardText does not interfere with dictation utterance IDs.
+        let clipInputBoard = NSPasteboard.withUniqueName()
+        defer { clipInputBoard.releaseGlobally() }
+        var clipInserted = ""
+        let clipInput = VoiceInput(board: clipInputBoard, insert: { s in clipInserted = s; return .inserted })
+        precondition(clipInput.commit("first", id: 1) == .inserted && clipInserted == "first")
+        precondition(clipInput.insertClipboardText("lineA\nlineB") == .inserted && clipInserted == "lineA\nlineB")
+        precondition(clipInput.commit("second", id: 2) == .inserted && clipInserted == "second")
+        print("PASS: image clipboard detection, no-newline image->text paste, and restore")
+
+        // AudioDucker guards: quiet skip, idempotent duck, manual override, device switch, restore.
+        var fakeDevice: AudioDeviceID? = 100
+        var fakeVol: Float = 0.80
+        var setCalls: [Float] = []
+        let ducker = AudioDucker(
+            backend: AudioDucker.Backend(
+                currentDeviceID: { fakeDevice },
+                getVolume: { _ in fakeVol },
+                setVolume: { _, v in fakeVol = v; setCalls.append(v); return true }
+            ),
+            factor: 0.25, minimumAudible: 0.12, duckDurationMs: 0, restoreDurationMs: 0
+        )
+        ducker.duck()
+        precondition(ducker.isDucked && abs(fakeVol - 0.20) < 0.001)
+        ducker.duck()
+        precondition(ducker.isDucked && abs(fakeVol - 0.20) < 0.001)
+        ducker.restore()
+        precondition(!ducker.isDucked && abs(fakeVol - 0.80) < 0.001)
+        // Manual adjustment during dictation must not be overwritten on restore.
+        ducker.duck()
+        fakeVol = 0.55
+        ducker.restore()
+        precondition(!ducker.isDucked && abs(fakeVol - 0.55) < 0.001)
+        // Device change during dictation must not blast the new output device.
+        ducker.duck()
+        fakeDevice = 200
+        let newDevVol: Float = 0.35
+        fakeVol = newDevVol
+        ducker.restore()
+        precondition(!ducker.isDucked && abs(fakeVol - newDevVol) < 0.001)
+        // Quiet volume below threshold is untouched.
+        setCalls.removeAll()
+        fakeDevice = 100
+        fakeVol = 0.10
+        ducker.duck()
+        precondition(!ducker.isDucked && setCalls.isEmpty)
+        print("PASS: audio ducker duck/restore, idempotency, manual & device guards")
         if CommandLine.arguments.contains("--fixture") {
             let settings = SettingsStore()
             var received = false
@@ -165,23 +449,34 @@ struct PipelineTests {
             let originalAllowInput = settings.allowVoiceInput
             let coordinator = SubtitleCoordinator(settings: settings, voiceInput: input)
             let checkRoutes = CommandLine.arguments.contains("--routes")
-            if checkRoutes { settings.isOverlayVisible = false }
+            if checkRoutes {
+                settings.isOverlayVisible = false
+                settings.duckVolumeWhileDictating = false
+                settings.clipboardVoiceCombo = false
+                settings.syncClipboardToPhone = false
+            }
             coordinator.startMobile()
             defer {
                 settings.allowVoiceInput = originalAllowInput
                 coordinator.shutdown()
             }
             for _ in 0..<450 {
-                if coordinator.pairingImage != nil || !coordinator.mobileMode { break }
+                if coordinator.mobileReady || !coordinator.mobileMode { break }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            guard let image = coordinator.pairingImage else {
+            guard coordinator.mobileReady else {
                 print(coordinator.mobileMessage)
                 throw CocoaError(.fileReadUnknown)
             }
-            if let path = env["SUBPULSE_TEST_QR"], let data = image.tiffRepresentation,
-               let png = NSBitmapImageRep(data:data)?.representation(using:.png,properties:[:]) {
-                try png.write(to: URL(fileURLWithPath:path))
+            let root = URL(fileURLWithPath: env["SUBPULSE_PAIRING_DIR"]!)
+            let identity = try Data(contentsOf: root.appendingPathComponent("mobile.json"))
+            let credentials = try JSONDecoder().decode([String:String].self, from: identity)
+            let token = env["SUBPULSE_TEST_DEVICE"]!
+            let expected = SHA256.hash(data: Data((credentials["pin"]! + token).utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            coordinator.onDeviceRequest = { [weak coordinator] in
+                guard let device = coordinator?.pendingDevices.first(where: { $0.id == expected }) else { return }
+                coordinator?.decideDevice(device, action: "allow")
             }
             print("Wi-Fi ready", coordinator.mobileHost)
             if checkRoutes {
@@ -221,11 +516,20 @@ struct PipelineTests {
                 let originalTranslateInput = settings.translateVoiceInput
                 settings.translateVoiceInput = false
                 defer { settings.translateVoiceInput = originalTranslateInput }
-                for allowed in [false, true] {
-                    coordinator.allowVoiceInput = allowed
+                var returns = 0
+                input.testReturn = {
+                    precondition(target?.lowercased().contains("weather") == true)
+                    returns += 1
+                    return true
+                }
+                for scenario in ["blocked", "cancel", "enabled", "return-copy", "return-empty", "return-incomplete", "return-field"] {
+                    target = ["return-field", "return-empty", "return-incomplete"].contains(scenario) ? "" : nil
+                    let oldReturns = returns
+                    let before = scratch.changeCount
+                    coordinator.allowVoiceInput = scenario != "blocked"
                     let client = Process()
                     client.executableURL = settings.pythonExecutableURL
-                    client.arguments = ["-I", "-B", "Tests/voice_smoke.py", coordinator.mobileHost, allowed ? "enabled" : "blocked"]
+                    client.arguments = ["-I", "-B", "Tests/voice_smoke.py", coordinator.mobileHost, scenario]
                     try client.run()
                     for _ in 0..<800 {
                         try await Task.sleep(for: .milliseconds(30))
@@ -237,7 +541,18 @@ struct PipelineTests {
                     }
                     if client.isRunning { client.terminate(); preconditionFailure("voice timeout") }
                     precondition(client.terminationStatus == 0)
+                    precondition(returns - oldReturns == (scenario == "return-field" ? 1 : 0))
+                    if scenario == "return-empty" || scenario == "return-incomplete" { precondition(target == "" && scratch.changeCount == before) }
+                    if scenario == "return-field" { precondition(target?.lowercased().contains("weather") == true) }
+                    if scenario == "cancel" {
+                        try await Task.sleep(for: .milliseconds(300))
+                        precondition(scratch.changeCount == before)
+                        print("PASS: cancellation after silence left the pasteboard intact")
+                    }
                 }
+                print("PASS: one Return after insertion, none for empty speech, clipboard or cancellation")
+                target = nil
+                input.testReturn = nil
                 let dictated = scratch.string(forType: .string)?.lowercased() ?? ""
                 precondition(dictated.contains("weather") && dictated.contains("chinese") && !dictated.contains("天气"))
                 precondition(dictated.components(separatedBy: "weather").count == 2)
