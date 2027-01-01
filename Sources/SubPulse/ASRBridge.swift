@@ -22,7 +22,7 @@ struct ASRTranscriptionOutput: Sendable {
 
 @MainActor
 final class ASRBridge {
-    private static let correctionBudgetMs = 1_000
+    private static let correctionBudgetMs = 3_000
     private let writer = DispatchQueue(label: "com.subpulse.engine.writer", qos: .userInitiated)
     private var generation = 0
     private var process: Process?

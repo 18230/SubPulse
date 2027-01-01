@@ -69,6 +69,30 @@ class CorrectionTests(unittest.TestCase):
             with patch.object(ranker, 'vote', return_value=-3):
                 self.assertEqual(ranker.correct("流失识别", time.monotonic() + 1), "流失识别")
 
+    def test_long_text_splits_by_punctuation_and_guards_quotes(self):
+        ranker = object.__new__(dc.Corrector)
+        ranker.variants = set()
+        seen = []
+
+        def fake_clause(clause, _deadline):
+            seen.append(clause)
+            return clause.replace("流失", "流式").replace("原马", "源码")
+
+        text = (
+            "今天先测试一下这个流失识别的稳定性，"
+            "“这里面引号跨越逗号，原马不要改。”"
+            "然后帮我看一下另外一个项目的原马在哪里，最后记得把今天的改动同步一下再继续验证整体流程效果是否符合预期，确保没有任何遗漏。"
+        )
+        self.assertGreater(len(text), 90)
+        with patch.object(ranker, '_correct_clause', side_effect=fake_clause):
+            out = ranker.correct(text, time.monotonic() + 3)
+        self.assertIn("流式识别", out)
+        self.assertIn("“这里面引号跨越逗号，原马不要改。”", out)
+        self.assertIn("另外一个项目的源码在哪里", out)
+        self.assertEqual(len(out), len(text))
+        self.assertFalse(any("原马不要改" in c for c in seen))
+        self.assertEqual(ranker.correct(text, time.monotonic() - 1), text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@ for line in sys.stdin:
     elif command == "correct_dictation":
         assert request["model"] == model
         if request["text"] == "慢":
-            time.sleep(1.15)
+            time.sleep(3.15)
         emit("corrected", id="old", text="错")
         emit("corrected", id=request["id"], text="流式识别")
         emit("corrected", id=request["id"], text="重复")

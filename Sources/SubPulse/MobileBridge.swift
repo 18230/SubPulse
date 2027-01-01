@@ -59,6 +59,7 @@ final class MobileBridge {
     var onClipPin: ((String, String) -> Void)?
     var onClipUnpin: (() -> Void)?
     var onRemoteKey: ((String) -> String?)?
+    var onTranslateToggle: ((Bool) -> Void)?
     var onFailure: ((String) -> Void)?
 
     static var addresses: [String] {
@@ -171,6 +172,10 @@ final class MobileBridge {
                         onClipPushImage?(fileURL, obj["bytes"] as? Int ?? 0)
                     }
                 }
+            case "set_translate":
+                if let enabled = obj["enabled"] as? Bool {
+                    onTranslateToggle?(enabled)
+                }
             case "clip_deliver":
                 let kind = obj["kind"] as? String ?? ""
                 if kind == "text", let text = obj["text"] as? String, !text.isEmpty {
@@ -245,6 +250,11 @@ final class MobileBridge {
     func sendTargetLabel(_ label: String) {
         guard process != nil else { return }
         write(["type": "target_label", "label": label])
+    }
+
+    func sendTranslateEnabled(_ enabled: Bool) {
+        guard process != nil else { return }
+        write(["type": "translate_enabled", "enabled": enabled])
     }
 
     func updateClipboardItem(id: Int64, text: String, original: String, translated: Bool) {

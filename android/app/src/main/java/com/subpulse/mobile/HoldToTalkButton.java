@@ -13,7 +13,7 @@ final class HoldToTalkButton extends View {
     private static final int TEAL = 0xff0b6b5a;
     private static final int TEAL_SOFT = 0xffe2f0ec;
     private static final int TRACK_BG = 0xffe5ecea;
-    private static final int TRACK_STROKE = 0xffd2dedb;
+    private static final int TRACK_STROKE = 0x140f2925;
     private static final int MUTED_ICON = 0xff7b8f8b;
 
     private final Paint puckPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -359,8 +359,10 @@ final class HoldToTalkButton extends View {
         }
         canvas.restoreToCount(clipSave);
 
-        trackStrokePaint.setColor((selected == HoldAction.INPUT || selected == HoldAction.LOCK) ? TRACK_STROKE : 0x550b6b5a);
-        canvas.drawRoundRect(trackRect, trackRadius, trackRadius, trackStrokePaint);
+        if (selected == HoldAction.INPUT || selected == HoldAction.LOCK) {
+            trackStrokePaint.setColor(TRACK_STROKE);
+            canvas.drawRoundRect(trackRect, trackRadius, trackRadius, trackStrokePaint);
+        }
 
         // Far-left & far-right destination glyphs smoothly fading before puck overlap
         float leftSlotX = trackLeft + puckRadius + density * 4f;

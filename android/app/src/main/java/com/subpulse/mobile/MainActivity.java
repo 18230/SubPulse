@@ -66,6 +66,7 @@ public class MainActivity extends Activity {
     private final Runnable focusClipPush = () -> maybeAutoPushPhoneClipboard(false);
     private boolean foreground;
     private boolean autoConnectAttempted;
+    private int translateSyncRev;
     private volatile WebSocket heartbeatSocket;
     private volatile OkHttpClient heartbeatClient;
     private final HoldGesture gesture = new HoldGesture();
@@ -232,29 +233,52 @@ public class MainActivity extends Activity {
         return badge.isEmpty() ? "跟随电脑目标语言" : "跟随电脑目标语言（" + badge + "）";
     }
 
+    private void applySyncedTranslate(boolean enabled, int rev) {
+        if (rev != translateSyncRev || gesture.active() || CaptionService.finishing) return;
+        if (translateArmed == enabled) return;
+        translateArmed = enabled;
+        if (translatePill != null) translatePill.setArmed(translateArmed, true);
+        if (holdButton != null) holdButton.setTranslateArmed(translateArmed);
+        updateTranslatePill();
+        updateInputCard(CaptionService.running);
+    }
+
     private void updateTranslatePill() {
         if (translatePill == null) return;
         String badge = targetLangBadge();
-        String desc = badge.isEmpty() ? "单次翻译（跟随电脑目标语言）" : "单次翻译为" + badge + "（跟随电脑设置）";
+        String desc = badge.isEmpty() ? "自动翻译（与电脑同步）" : "自动翻译为" + badge + "（与电脑同步）";
         translatePill.setDescription(desc);
         translatePill.setArmed(translateArmed, false);
-    }
-
-    private void clearTranslateOnce() {
-        translateArmed = false;
-        if (translatePill != null) translatePill.setArmed(false, true);
-        if (holdButton != null) holdButton.setTranslateArmed(false);
     }
 
     private void toggleTranslateOnce() {
         if (CaptionService.finishing) return;
         selectionRevision++;
-        translateArmed = !translateArmed;
-        if (translatePill != null) translatePill.setArmed(translateArmed, true);
-        if (holdButton != null) holdButton.setTranslateArmed(translateArmed);
-        Haptics.toggleClip(this, translatePill, translateArmed);
-        if (translateArmed && "ready".equals(CaptionService.connState)) {
-            requestPreview(false);
+        int rev = ++translateSyncRev;
+        boolean next = !translateArmed;
+        translateArmed = next;
+        if (translatePill != null) translatePill.setArmed(next, true);
+        if (holdButton != null) holdButton.setTranslateArmed(next);
+        Haptics.toggleClip(this, translatePill, next);
+        String pair = prefs.getString("pair", "");
+        if (!pair.isEmpty() && "ready".equals(CaptionService.connState)) {
+            MacControl.request(pair, "{\"op\":\"set_translate\",\"enabled\":" + next + "}", reply -> {
+                if (isFinishing() || isDestroyed() || rev != translateSyncRev) return;
+                if (reply == null) {
+                    toast("暂未同步到电脑，请检查连接");
+                    return;
+                }
+                if (reply.has("enabled")) {
+                    boolean serverEnabled = reply.optBoolean("enabled", next);
+                    String lbl = reply.optString("targetLabel", "");
+                    if (!lbl.isEmpty()) CaptionService.targetLabel = lbl;
+                    translateArmed = serverEnabled;
+                    if (translatePill != null) translatePill.setArmed(serverEnabled, false);
+                    if (holdButton != null) holdButton.setTranslateArmed(serverEnabled);
+                    updateTranslatePill();
+                    updateInputCard(CaptionService.running);
+                }
+            });
         }
         updateInputCard(CaptionService.running);
     }
@@ -265,7 +289,7 @@ public class MainActivity extends Activity {
             return modeSummary + " · " + armedClipboardPreview();
         }
         if (attachClipboardArmed) return armedClipboardPreview();
-        if (translateArmed) return modeSummary + " · 发完自动复位";
+        if (translateArmed) return modeSummary + " · 与电脑同步";
         return "";
     }
 
@@ -306,6 +330,7 @@ public class MainActivity extends Activity {
         if (!capture && pair.equals(pendingLabelPair)) return;
         pendingLabelPair = pair;
         int labelGen = ++labelRequest;
+        int syncRev = translateSyncRev;
         int gen = capture ? ++clipPreviewGen : clipPreviewGen;
         MacControl.request(pair, "{\"op\":\"current\",\"capture\":" + capture + "}", reply -> {
             if (labelGen == labelRequest) pendingLabelPair = null;
@@ -317,6 +342,9 @@ public class MainActivity extends Activity {
             }
             String label = reply == null ? "" : reply.optString("targetLabel", "");
             if (labelGen == labelRequest && !label.isEmpty()) CaptionService.targetLabel = label;
+            if (reply != null && reply.has("translateEnabled")) {
+                applySyncedTranslate(reply.optBoolean("translateEnabled", translateArmed), syncRev);
+            }
             updateTranslatePill();
             if (capture) {
                 clipPreviewLoading = false;
@@ -371,9 +399,9 @@ public class MainActivity extends Activity {
             case "done": title = (fb != null && !fb.isEmpty()) ? fb : "输入完成"; break;
             default:
                 if (gesture.active() && gesture.action() == HoldAction.LOCK) title = "松开锁定免按住";
-                else if (attachClipboardArmed && translateArmed) title = "已开启翻译 + 剪贴板";
+                else if (attachClipboardArmed && translateArmed) title = "已开启自动翻译 + 剪贴板";
                 else if (attachClipboardArmed) title = "已预挂剪贴板";
-                else if (translateArmed) title = "已开启单次翻译";
+                else if (translateArmed) title = "已开启自动翻译";
                 else title = "准备就绪";
                 break;
         }
@@ -386,7 +414,7 @@ public class MainActivity extends Activity {
         boolean anyArmed = attachClipboardArmed || translateArmed;
         String detail;
         if (gesture.active() && gesture.action() == HoldAction.CANCEL) {
-            detail = anyArmed ? "取消本次语音并重置上方开关" : "丢弃这次语音，滑回中间可继续输入";
+            detail = attachClipboardArmed ? "取消本次语音并清除剪贴板附加" : "丢弃这次语音，滑回中间可继续输入";
         } else if (gesture.active() && gesture.action() == HoldAction.LOCK) {
             detail = "松手后继续录音，方便口述长内容";
         } else if (gesture.active() && gesture.action() == HoldAction.RETURN) {
@@ -484,7 +512,6 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         prefs = getSharedPreferences("mobile", MODE_PRIVATE);
         clipStore = new ClipboardStore(this);
         Configuration window = getResources().getConfiguration();
@@ -524,7 +551,7 @@ public class MainActivity extends Activity {
         header.addView(brand, new LinearLayout.LayoutParams(0, -2, 1f));
 
         TextView badge = new TextView(this);
-        String verLabel = "v0.9.14";
+        String verLabel = "v0.9.15";
         try {
             String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (vn != null && !vn.isEmpty()) verLabel = "v" + vn;
@@ -689,7 +716,7 @@ public class MainActivity extends Activity {
         clipLp.setMarginEnd(dp(12));
         capsuleRow.addView(attachClipPill, clipLp);
 
-        translatePill = new AttachClipCapsule(this, pageScale, "translate", "翻译", "单次翻译");
+        translatePill = new AttachClipCapsule(this, pageScale, "translate", "翻译", "自动翻译");
         translatePill.setOnClickListener(v -> toggleTranslateOnce());
         updateTranslatePill();
         capsuleRow.addView(translatePill, new LinearLayout.LayoutParams(-2, dp(38)));
@@ -897,7 +924,6 @@ public class MainActivity extends Activity {
     private void cancelSelection() {
         selectionRevision++;
         if (attachClipboardArmed) clearAttachClipboard(true);
-        if (translateArmed) clearTranslateOnce();
     }
 
     private void sendDictation(boolean pressReturn, View view) {
@@ -905,17 +931,15 @@ public class MainActivity extends Activity {
         String id = snapshot, pair = snapshotPair, kind = clipPreviewKind, preview = clipPreviewText;
         int revision = ++selectionRevision;
         if (clip) clearAttachClipboard(false);
-        if (translate) clearTranslateOnce();
         Haptics.releaseSend(this, view);
         Intent intent = new Intent(this, CaptionService.class).setAction("stop")
             .putExtra("pressReturn", pressReturn).putExtra("attachClipboard", clip)
             .putExtra("snapshot", id).putExtra("translateOnce", translate);
-        if (clip || translate) {
+        if (clip) {
             intent.putExtra("retry", new ResultReceiver(ui) {
                 @Override protected void onReceiveResult(int code, Bundle data) {
                     if (revision != selectionRevision || isFinishing() || isDestroyed()) return;
-                    translateArmed = translate;
-                    if (clip && (pair.isEmpty() || pair.equals(prefs.getString("pair", "")))) {
+                    if (pair.isEmpty() || pair.equals(prefs.getString("pair", ""))) {
                         attachClipboardArmed = true;
                         snapshot = id;
                         snapshotPair = pair;
@@ -923,7 +947,6 @@ public class MainActivity extends Activity {
                         clipPreviewText = preview;
                         updateAttachClipPill();
                     }
-                    updateTranslatePill();
                     updateInputCard(CaptionService.running);
                 }
             });
@@ -1862,6 +1885,7 @@ public class MainActivity extends Activity {
     // Only a check socket can request permission. Never start audio or clipboard sync for a candidate.
     private void verifyConnection(Pairing p, boolean manual, int generation, boolean retryDiscovery) {
         checkStatus = "正在连接 " + p.host + "…";
+        int syncRev = translateSyncRev;
         try {
             OkHttpClient client = p.client(3);
             heartbeatClient = client;
@@ -1871,6 +1895,9 @@ public class MainActivity extends Activity {
                     if (!done.compareAndSet(false, true)) return;
                     String result = reply == null ? "error" : reply.optString("type", "error");
                     Pairing confirmed = reply == null ? p : p.confirmedBy(reply);
+                    boolean hasTranslate = reply != null && reply.has("translateEnabled");
+                    boolean syncedTranslate = hasTranslate && reply.optBoolean("translateEnabled", false);
+                    String syncedLabel = reply == null ? "" : reply.optString("targetLabel", "");
                     runOnUiThread(() -> {
                         if (heartbeatSocket == ws) heartbeatSocket = null;
                         if (heartbeatClient == client) heartbeatClient = null;
@@ -1879,6 +1906,10 @@ public class MainActivity extends Activity {
                             awaitingApproval = null;
                             discoverMac(true);
                         } else {
+                            if ("ok".equals(result) && confirmed.pin.equals(Pairing.savedPin(prefs))) {
+                                if (!syncedLabel.isEmpty()) CaptionService.targetLabel = syncedLabel;
+                                if (hasTranslate) applySyncedTranslate(syncedTranslate, syncRev);
+                            }
                             finishCheck(confirmed, result, manual);
                         }
                     });

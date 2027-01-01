@@ -42,6 +42,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         coordinator.autoStartMobileIfConfigured()
+        if !coordinator.mobileMode {
+            coordinator.refreshCache()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

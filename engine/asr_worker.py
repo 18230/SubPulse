@@ -351,7 +351,7 @@ class MTEngine:
         self.corrector = ranker
 
     def correct_dictation(self, text, model_id, expires):
-        remaining = min(1.0, expires - time.time())
+        remaining = min(3.0, expires - time.time())
         if remaining <= 0 or self.corrector is None or model_id != self.model_id:
             return text
         return self.corrector.correct(text, time.monotonic() + remaining)

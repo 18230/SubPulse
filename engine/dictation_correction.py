@@ -24,6 +24,13 @@ BEFORE_NAME = re.compile(r'发给|交给|联系|见到|遇到|通知|叫|署名|
 AFTER_NAME = re.compile(r'先生|女士|经理|老师|同学|主任|医生|教授|师傅|律师')
 SENSITIVE = set("零一二三四五六七八九十百千万亿两〇不没别无非未勿")
 HAN = re.compile('[一-鿿]')
+CLAUSE_SPLIT = re.compile(r'([^。！？；，,!?;\n”」』》]+[。！？；，,!?;\n”」』》]*|[。！？；，,!?;\n”」』》]+)')
+QUOTE_OPEN = {'“': '”', '「': '」', '『': '』', '《': '》'}
+QUOTE_CLOSE = set(QUOTE_OPEN.values())
+
+
+def split_clauses(text):
+    return [m.group(0) for m in CLAUSE_SPLIT.finditer(text)]
 
 
 def protected_positions(text):
@@ -221,7 +228,7 @@ class Corrector:
         logits = self.model(mx.array([a[:k]]))[0, -1].astype(mx.float32)
         return (logits[b[k]] - logits[a[k]]).item()
 
-    def correct(self, text, deadline):
+    def _correct_clause(self, text, deadline):
         if (not 1 < len(text) <= 90 or not HAN.search(text) or PROTECTED.search(text)
                 or self.variants.intersection(text) or time.monotonic() >= deadline):
             return text
@@ -239,3 +246,29 @@ class Corrector:
         if len(text) <= 32 and self.vote(text, best.text) >= 5 and time.monotonic() < deadline:
             return best.text
         return text
+
+    def correct(self, text, deadline):
+        if time.monotonic() >= deadline:
+            return text
+        if len(text) <= 90:
+            return self._correct_clause(text, deadline)
+        clauses = split_clauses(text)
+        if len(clauses) <= 1:
+            return text
+        out = []
+        quote_stack = []
+        ascii_quote = False
+        for clause in clauses:
+            inside_quote = bool(quote_stack) or ascii_quote
+            for ch in clause:
+                if ch in QUOTE_OPEN:
+                    quote_stack.append(QUOTE_OPEN[ch])
+                elif ch in QUOTE_CLOSE and quote_stack and quote_stack[-1] == ch:
+                    quote_stack.pop()
+                elif ch == '"':
+                    ascii_quote = not ascii_quote
+            if inside_quote or time.monotonic() >= deadline or len(clause) > 90:
+                out.append(clause)
+            else:
+                out.append(self._correct_clause(clause, deadline))
+        return "".join(out)

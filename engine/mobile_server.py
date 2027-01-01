@@ -223,6 +223,7 @@ async def run(host, reset=False, allow_input_default=False):
             pending_replies.pop(request, None)
 
     target_label = ""
+    translate_enabled = False
 
     # Older clients use named commands. Normalize both formats to the same flags.
     legacy_finish = {
@@ -332,7 +333,7 @@ async def run(host, reset=False, allow_input_default=False):
         append_clip(entry)
 
     async def receive(ws):
-        nonlocal active, generation
+        nonlocal active, generation, translate_enabled
         try:
             try:
                 peer = ipaddress.IPv4Address(ws.remote_address[0])
@@ -359,7 +360,11 @@ async def run(host, reset=False, allow_input_default=False):
             devices.connections[ws] = device
             if ws.request.path == "/check":
                 emit("seen", peer=str(peer))
-                await ws.send(json.dumps({"type": "ok", "platform": HOST_PLATFORM}))
+                await ws.send(json.dumps({
+                    "type": "ok", "platform": HOST_PLATFORM,
+                    "translateEnabled": translate_enabled,
+                    "targetLabel": target_label,
+                }))
                 return
             if ws.request.path == "/clipboard":
                 emit("seen", peer=str(peer))
@@ -392,6 +397,15 @@ async def run(host, reset=False, allow_input_default=False):
                         await ws.send(json.dumps({
                             "type": "current", "kind": reply.get("kind", "none"),
                             "preview": reply.get("preview", ""), "snapshot": reply.get("snapshot", ""),
+                            "targetLabel": target_label,
+                            "translateEnabled": translate_enabled,
+                        }))
+                    elif op == "set_translate":
+                        translate_enabled = req.get("enabled") is True
+                        emit("set_translate", enabled=translate_enabled)
+                        await ws.send(json.dumps({
+                            "type": "translate_state",
+                            "enabled": translate_enabled,
                             "targetLabel": target_label,
                         }))
                     elif op == "release":
@@ -574,6 +588,7 @@ async def run(host, reset=False, allow_input_default=False):
                                       "supportsClipboardReturn": mode == "dictation",
                                       "supportsTranslate": mode == "dictation",
                                       "targetLabel": target_label,
+                                      "translateEnabled": translate_enabled,
                                       "supportsBatch": mode == "dictation", "supportsBatchLength": mode == "dictation"}))
             first = True
             # Allow a bounded startup burst for audio recorded during the TLS handshake.
@@ -692,6 +707,9 @@ async def run(host, reset=False, allow_input_default=False):
                     lbl = str(msg.get("label", "")).strip()[:12]
                     if lbl:
                         target_label = lbl
+                    continue
+                if msg.get("type") == "translate_enabled":
+                    translate_enabled = msg.get("enabled") is True
                     continue
                 if msg.get("type") == "clip_update":
                     try:

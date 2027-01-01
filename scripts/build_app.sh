@@ -35,9 +35,11 @@ swiftc -O \
   -o "$BUILD_DIR/$APP_NAME"
 
 echo "==> Packaging $APP_BUNDLE..."
+PREV_DIR=""
 if [[ -e "$APP_BUNDLE" ]]; then
     [[ "$(plutil -extract CFBundleIdentifier raw "$CONTENTS/Info.plist")" == "com.subpulse.mac" ]] || exit 1
-    mv "$APP_BUNDLE" "$(mktemp -d "$BUILD_DIR/previous.XXXXXX")/SubPulse.old"
+    PREV_DIR="$(mktemp -d "$BUILD_DIR/previous.XXXXXX")"
+    mv "$APP_BUNDLE" "$PREV_DIR/SubPulse.old"
 fi
 mkdir -p "$MACOS" "$RESOURCES"
 
@@ -69,9 +71,9 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.9.14</string>
+    <string>0.9.15</string>
     <key>CFBundleVersion</key>
-    <string>30</string>
+    <string>31</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -110,4 +112,5 @@ while IFS= read -r -d '' f; do
 done < <(find "$RESOURCES/Runtime" -type f \( -name '*.dylib' -o -name '*.so' -o -name 'python3.13' \) -print0)
 codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
+if [[ -n "$PREV_DIR" ]]; then rm -rf "$PREV_DIR"; fi
 echo "==> Standalone app: $APP_BUNDLE"

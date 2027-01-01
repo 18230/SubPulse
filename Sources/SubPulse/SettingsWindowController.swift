@@ -1,9 +1,11 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var coordinator: SubtitleCoordinator
     @ObservedObject var settings: SettingsStore
+    @StateObject private var hotkeyRecorder = HotkeyRecorder()
 
     var body: some View {
         TabView(selection: $coordinator.selectedSettingsTab) {
@@ -13,7 +15,7 @@ struct SettingsView: View {
 
             mobileTab
                 .tag(1)
-                .tabItem { Label("手机连接", systemImage: "iphone.radiowaves.left.and.right") }
+                .tabItem { Label("语音与手机", systemImage: "iphone.radiowaves.left.and.right") }
 
             engineTab
                 .tag(2)
@@ -217,17 +219,70 @@ struct SettingsView: View {
                 }
             }
 
-            Section("字幕与权限") {
-                Picker("字幕显示", selection: Binding(
-                    get: { settings.mobileDisplay }, set: { coordinator.setMobileDisplay($0) }
-                )) {
-                    ForEach(MobileDisplay.allCases, id: \.self) { destination in
-                        Text(destination.title).tag(destination)
+            Section("电脑端语音输入") {
+                Toggle("启用电脑端语音输入", isOn: $settings.desktopDictationEnabled)
+                    .help("按住热键说话、松开输入到当前光标处（Esc 取消），复用本地识别与纠错引擎，零额外模型。")
+
+                Picker("触发热键", selection: $settings.desktopDictationHotkey) {
+                    ForEach(DesktopDictationHotkey.allCases) { key in
+                        if key == .custom {
+                            if let custom = settings.customDesktopHotkey {
+                                Text("自定义：\(custom.displayName)").tag(key)
+                            }
+                        } else {
+                            Text(key.displayName).tag(key)
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
-                .help("控制手机实时翻译字幕显示在手机还是电脑上。")
+                .disabled(!settings.desktopDictationEnabled || hotkeyRecorder.isRecording)
 
+                HStack(spacing: 8) {
+                    Button(hotkeyRecorder.isRecording ? "请按下任意键或组合键…（Esc 取消）" : "点击录制热键") {
+                        if hotkeyRecorder.isRecording {
+                            hotkeyRecorder.stop()
+                        } else {
+                            hotkeyRecorder.start(
+                                onPause: { coordinator.setHotkeyRecordingPaused($0) },
+                                onCapture: { captured in
+                                    settings.customDesktopHotkey = captured
+                                    settings.desktopDictationHotkey = .custom
+                                }
+                            )
+                        }
+                    }
+                    .disabled(!settings.desktopDictationEnabled)
+
+                    if hotkeyRecorder.isRecording {
+                        Button("取消") { hotkeyRecorder.stop() }
+                    } else {
+                        Text("支持单修饰键、单键或组合键")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .onDisappear { hotkeyRecorder.stop() }
+
+                Toggle("语音输入自动翻译（与手机同步）", isOn: $settings.translateVoiceInput)
+                    .help("开启后，电脑端和手机端语音输入都会按「翻译与术语」中的目标语言翻译；手机端开关保持同步且发完不自动复位。")
+
+                let micAuth = AVCaptureDevice.authorizationStatus(for: .audio)
+                if settings.desktopDictationEnabled && micAuth != .authorized {
+                    HStack(spacing: 8) {
+                        Text(micAuth == .notDetermined ? "首次按下热键时会请求麦克风权限" : "未获得麦克风权限")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        if micAuth == .denied || micAuth == .restricted {
+                            Button("打开设置") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section("字幕与权限") {
                 TimelineView(.periodic(from: .now, by: 2)) { _ in
                     if VoiceInput.trusted {
                         LabeledContent("辅助功能权限") {
@@ -359,7 +414,7 @@ struct SettingsView: View {
                         Text(opt.displayName).tag(opt)
                     }
                 }
-                Text("电脑和手机字幕使用此目标语言。手机语音输入页打开「翻译」胶囊时也使用此语言。同语种自动跳过翻译。")
+                Text("电脑和手机字幕使用此目标语言；开启「语音输入自动翻译」时两端语音输入也使用此语言。同语种自动跳过翻译。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 

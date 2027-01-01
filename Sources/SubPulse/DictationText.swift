@@ -5,13 +5,29 @@ enum DictationText {
     private static let protected = try! NSRegularExpression(
         pattern: #"“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|[a-zA-Z]+://[^\s，。！？]+|[a-zA-Z0-9_.+-]+@[a-zA-Z0-9_.-]+\.[a-zA-Z]+"#)
 
-    static func canCorrect(_ text: String) -> Bool {
-        (2...90).contains(text.count) && text.range(of: #"[一-鿿]"#, options: .regularExpression) != nil
+    static let defaultASRContext = "流式识别, 流式语音输入, 源码, 业务逻辑, 返回值, 剪贴板, SubPulse, GitHub, OpenAI, API, ADB, Swift, MLX"
+
+    private static let clausePattern = try! NSRegularExpression(
+        pattern: #"[^。！？；，,!?;\n”」』》]+[。！？；，,!?;\n”」』》]*|[。！？；，,!?;\n”」』》]+"#)
+
+    private static func splitClauses(_ text: String) -> [String] {
+        let ns = text as NSString
+        return clausePattern.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            .map { ns.substring(with: $0.range) }
     }
 
-    // Treat a worker response as a bounded edit, never as an arbitrary replacement.
-    static func validated(_ candidate: String?, for text: String) -> String {
-        guard let candidate, candidate != text, text.count == candidate.count else { return text }
+    static func canCorrect(_ text: String) -> Bool {
+        guard text.count >= 2, text.range(of: #"[一-鿿]"#, options: .regularExpression) != nil else {
+            return false
+        }
+        if text.count <= 90 { return true }
+        return splitClauses(text).contains { clause in
+            (2...90).contains(clause.count) && clause.range(of: #"[一-鿿]"#, options: .regularExpression) != nil
+        }
+    }
+
+    private static func validateClause(_ candidate: String, for text: String) -> String {
+        guard candidate != text, text.count == candidate.count, text.count <= 90 else { return text }
         let protectedChars = "零一二三四五六七八九十百千万亿两〇不没别无非未勿"
         var first: Int?
         for (i, pair) in zip(text, candidate).enumerated() where pair.0 != pair.1 {
@@ -23,6 +39,27 @@ enum DictationText {
             }
         }
         return candidate
+    }
+
+    // Treat a worker response as bounded per-clause edits, never as an arbitrary replacement.
+    static func validated(_ candidate: String?, for text: String) -> String {
+        guard let candidate, candidate != text, text.count == candidate.count else { return text }
+        if text.count <= 90 {
+            return validateClause(candidate, for: text)
+        }
+        let origClauses = splitClauses(text)
+        guard origClauses.count > 1 else { return text }
+        var idx = candidate.startIndex
+        var out = ""
+        for orig in origClauses {
+            guard let end = candidate.index(idx, offsetBy: orig.count, limitedBy: candidate.endIndex) else {
+                return text
+            }
+            let cand = String(candidate[idx..<end])
+            out += validateClause(cand, for: orig)
+            idx = end
+        }
+        return idx == candidate.endIndex ? out : text
     }
 
     static func technicalSpacing(_ text: String) -> String {

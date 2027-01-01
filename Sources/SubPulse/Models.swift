@@ -1,20 +1,6 @@
 import Foundation
 import CoreGraphics
 
-enum MobileDisplay: String, CaseIterable {
-    case phone, mac, both
-
-    var title: String {
-        switch self {
-        case .phone: return "仅手机显示"
-        case .mac: return "仅电脑显示"
-        case .both: return "手机和电脑同时显示"
-        }
-    }
-    var showsMac: Bool { self != .phone }
-    var showsPhone: Bool { self != .mac }
-}
-
 enum TargetLanguageOption: String, CaseIterable, Identifiable, Codable {
     case simplifiedChinese = "zh-Hans"
     case traditionalChinese = "zh-Hant"
@@ -61,7 +47,7 @@ enum TargetLanguageOption: String, CaseIterable, Identifiable, Codable {
         case .english: return "EN"
         case .japanese: return "JA"
         case .korean: return "KO"
-        default: return rawValue.uppercased()
+        default: return promptName
         }
     }
 
@@ -437,6 +423,44 @@ struct SubtitleEntry: Identifiable, Equatable {
         let secs = (totalMs % 60_000) / 1000
         let ms = totalMs % 1000
         return String(format: "%02d:%02d:%02d,%03d", hours, mins, secs, ms)
+    }
+}
+
+struct CustomHotkey: Codable, Equatable {
+    let keyCode: UInt16
+    let isModifierOnly: Bool
+    let modifierMask: UInt
+    let displayName: String
+
+    static let rightOption = CustomHotkey(keyCode: 61, isModifierOnly: true, modifierMask: 0x0000_0040, displayName: "右 Option (⌥)")
+    static let rightCommand = CustomHotkey(keyCode: 54, isModifierOnly: true, modifierMask: 0x0000_0010, displayName: "右 Command (⌘)")
+    static let optionSpace = CustomHotkey(keyCode: 49, isModifierOnly: false, modifierMask: 1 << 19, displayName: "Option + Space")
+}
+
+enum DesktopDictationHotkey: String, CaseIterable, Identifiable, Codable {
+    case rightOption = "right_option"
+    case rightCommand = "right_command"
+    case optionSpace = "option_space"
+    case custom = "custom"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .rightOption: return "按住右 Option (⌥)"
+        case .rightCommand: return "按住右 Command (⌘)"
+        case .optionSpace: return "按住 Option + Space"
+        case .custom: return "自定义热键"
+        }
+    }
+
+    var presetHotkey: CustomHotkey? {
+        switch self {
+        case .rightOption: return .rightOption
+        case .rightCommand: return .rightCommand
+        case .optionSpace: return .optionSpace
+        case .custom: return nil
+        }
     }
 }
 

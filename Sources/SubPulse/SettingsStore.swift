@@ -112,10 +112,6 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-    @Published var mobileDisplay: MobileDisplay {
-        didSet { save(mobileDisplay.rawValue, for: .mobileDisplay) }
-    }
-
     @Published var allowVoiceInput: Bool {
         didSet { save(allowVoiceInput, for: .allowVoiceInput) }
     }
@@ -132,6 +128,32 @@ final class SettingsStore: ObservableObject {
         didSet { save(modelDownloadSource.rawValue, for: .modelDownloadSource) }
     }
 
+    @Published var desktopDictationEnabled: Bool {
+        didSet { save(desktopDictationEnabled, for: .desktopDictationEnabled) }
+    }
+
+    @Published var desktopDictationHotkey: DesktopDictationHotkey {
+        didSet { save(desktopDictationHotkey.rawValue, for: .desktopDictationHotkey) }
+    }
+
+    @Published var customDesktopHotkey: CustomHotkey? {
+        didSet {
+            if let customDesktopHotkey, let data = try? JSONEncoder().encode(customDesktopHotkey) {
+                defaults.set(data, forKey: Key.customDesktopHotkey.rawValue)
+            } else {
+                defaults.removeObject(forKey: Key.customDesktopHotkey.rawValue)
+            }
+        }
+    }
+
+    var activeDesktopHotkey: CustomHotkey {
+        desktopDictationHotkey == .custom ? (customDesktopHotkey ?? .rightOption) : (desktopDictationHotkey.presetHotkey ?? .rightOption)
+    }
+
+    @Published var translateVoiceInput: Bool {
+        didSet { save(translateVoiceInput, for: .translateVoiceInput) }
+    }
+
     @Published var isOverlayVisible: Bool = true
 
     private enum Key: String {
@@ -140,18 +162,27 @@ final class SettingsStore: ObservableObject {
         case duckVolumeWhileDictating, dictationPunctuation
         case translateSyncedClipboard
         case translationBackend, apiBaseURL, apiKey, apiModel
-        case showOriginalLine, clickThrough, mobileDisplay
+        case showOriginalLine, clickThrough
         case allowVoiceInput, lastMobileHost, autoStartMobile, modelDownloadSource
+        case desktopDictationEnabled, desktopDictationHotkey, customDesktopHotkey, translateVoiceInput
         case overlayFontSize, overlayOpacity, overlayWidth
         case overlayOriginX, overlayOriginY
     }
 
     init() {
-        self.mobileDisplay = MobileDisplay(rawValue: defaults.string(forKey: Key.mobileDisplay.rawValue) ?? "") ?? .phone
         self.allowVoiceInput = defaults.object(forKey: Key.allowVoiceInput.rawValue) as? Bool ?? true
         self.lastMobileHost = defaults.string(forKey: Key.lastMobileHost.rawValue) ?? ""
         self.autoStartMobile = defaults.object(forKey: Key.autoStartMobile.rawValue) as? Bool ?? true
         self.modelDownloadSource = ModelDownloadSource(rawValue: defaults.string(forKey: Key.modelDownloadSource.rawValue) ?? "") ?? .official
+        self.desktopDictationEnabled = defaults.object(forKey: Key.desktopDictationEnabled.rawValue) as? Bool ?? false
+        self.desktopDictationHotkey = DesktopDictationHotkey(rawValue: defaults.string(forKey: Key.desktopDictationHotkey.rawValue) ?? "") ?? .rightOption
+        if let data = defaults.data(forKey: Key.customDesktopHotkey.rawValue),
+           let decoded = try? JSONDecoder().decode(CustomHotkey.self, from: data) {
+            self.customDesktopHotkey = decoded
+        } else {
+            self.customDesktopHotkey = nil
+        }
+        self.translateVoiceInput = defaults.object(forKey: Key.translateVoiceInput.rawValue) as? Bool ?? false
         self.selectedModel = ASRModelOption(rawValue: defaults.string(forKey: Key.model.rawValue) ?? "") ?? .qwen06b4bit
         self.selectedMTModel = MTModelOption(rawValue: defaults.string(forKey: Key.mtModel.rawValue) ?? "") ?? .hymt2_18b_4bit
         self.sourceLanguage = SourceLanguageOption(rawValue: defaults.string(forKey: Key.sourceLang.rawValue) ?? "") ?? .auto
@@ -169,7 +200,7 @@ final class SettingsStore: ObservableObject {
         self.apiModel = defaults.string(forKey: Key.apiModel.rawValue) ?? "Qwen/Qwen2.5-7B-Instruct"
         self.showOriginalLine = defaults.object(forKey: Key.showOriginalLine.rawValue) as? Bool ?? true
         self.clickThrough = defaults.object(forKey: Key.clickThrough.rawValue) as? Bool ?? false
-        self.overlayFontSize = defaults.object(forKey: Key.overlayFontSize.rawValue) as? Double ?? 22
+        self.overlayFontSize = defaults.object(forKey: Key.overlayFontSize.rawValue) as? Double ?? 14
         self.overlayOpacity = defaults.object(forKey: Key.overlayOpacity.rawValue) as? Double ?? 0.72
         self.overlayWidth = defaults.object(forKey: Key.overlayWidth.rawValue) as? Double ?? 760
         self.overlayOriginX = defaults.object(forKey: Key.overlayOriginX.rawValue) as? Double

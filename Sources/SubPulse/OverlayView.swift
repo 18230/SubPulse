@@ -73,7 +73,7 @@ struct OverlayView: View {
         // Single clean rounded bar; controls fade in INSIDE the top corners on hover
         // without pushing text down or adding any extra floating bar outside.
         VStack(spacing: 2) {
-            if let line = coordinator.overlayLine {
+            if coordinator.desktopDictationNotice == nil, let line = coordinator.overlayLine {
                 VStack(spacing: 2) {
                     if settings.showOriginalLine, !line.originalText.isEmpty, line.originalText != line.translatedText {
                         Text(line.originalText)
@@ -119,11 +119,25 @@ struct OverlayView: View {
 
                     Text(placeholderTitle)
                         .font(.system(size: max(13, settings.overlayFontSize * 0.72), weight: .medium))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(isMissingModels ? Color(red: 1.0, green: 0.88, blue: 0.35) : Color.white)
                         .lineLimit(1)
                         .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
 
-                    if !settings.clickThrough {
+                    if isMissingModels && !settings.clickThrough {
+                        Button(action: {
+                            coordinator.selectedSettingsTab = 0
+                            onOpenSettings()
+                        }) {
+                            Text("去下载")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.black.opacity(0.9))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3)
+                                .background(Color(red: 1.0, green: 0.86, blue: 0.35), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("打开设置「模型管理」手动下载模型")
+                    } else if !settings.clickThrough && coordinator.downloadingID == nil && coordinator.desktopDictationNotice == nil {
                         Text("· 可直接拖动调整位置")
                             .font(.system(size: 11, weight: .regular))
                             .foregroundStyle(Color(white: 0.80))
@@ -133,10 +147,11 @@ struct OverlayView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 9)
-                .allowsHitTesting(false)
+                .allowsHitTesting(isMissingModels && !settings.clickThrough)
             }
 
-            if !coordinator.mobileMode, let warn = coordinator.warningMessage, !warn.isEmpty {
+            if !coordinator.mobileMode, !isMissingModels || coordinator.overlayLine != nil,
+               let warn = coordinator.warningMessage, !warn.isEmpty {
                 Text(warn)
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(Color(red: 1.0, green: 0.88, blue: 0.35))
@@ -236,7 +251,17 @@ struct OverlayView: View {
                    value: coordinator.overlayLine?.id)
     }
 
+    private var isMissingModels: Bool {
+        coordinator.downloadingID == nil && !coordinator.missingRequiredModelNames.isEmpty
+    }
+
     private var statusDotColor: Color {
+        if let notice = coordinator.desktopDictationNotice {
+            if notice.contains("正在录音") { return Color(red: 0.24, green: 0.90, blue: 0.56) }
+            if notice.contains("正在识别") || notice.contains("准备") { return .orange }
+            return Color.white
+        }
+        if coordinator.downloadingID != nil || isMissingModels { return .orange }
         if case .error = coordinator.status { return .red }
         if case .loadingModel = coordinator.status { return .orange }
         if coordinator.isListening {
@@ -248,6 +273,20 @@ struct OverlayView: View {
     }
 
     private var placeholderTitle: String {
+        if let notice = coordinator.desktopDictationNotice {
+            return notice
+        }
+        if let id = coordinator.downloadingID {
+            let name = id.components(separatedBy: "/").last ?? id
+            if coordinator.downloadTotal > 0 {
+                let pct = Int(min(100, Double(coordinator.downloadBytes) / Double(coordinator.downloadTotal) * 100))
+                return "正在下载模型 \(name)（\(pct)%）"
+            }
+            return "正在下载模型 \(name)…"
+        }
+        if isMissingModels {
+            return "尚未下载本地模型，请先在「模型管理」手动下载"
+        }
         if coordinator.isListening {
             return coordinator.isSpeechActive ? "正在识别语音…" : "正在监听\(settings.audioSource.displayName)…"
         }

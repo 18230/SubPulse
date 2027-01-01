@@ -26,6 +26,9 @@ struct PipelineTests {
         precondition(SettingsStore().translateSyncedClipboard)
         precondition(TargetLanguageOption.english.shortBadge == "EN")
         precondition(TargetLanguageOption.simplifiedChinese.shortBadge == "中文")
+        precondition(TargetLanguageOption.french.shortBadge == "法语")
+        precondition(TargetLanguageOption.german.shortBadge == "德语")
+        precondition(TargetLanguageOption.thai.shortBadge == "泰语")
         print("PASS: dictation preferences, clipboard translation default off, target short badges")
     }
 
@@ -119,6 +122,12 @@ struct PipelineTests {
         precondition(DictationText.canCorrect("这个借口的返回值"))
         precondition(!DictationText.canCorrect("Hello, everyone!"))
         precondition(!DictationText.canCorrect(String(repeating: "长", count: 91)))
+        let longText = "我想把语音输入改成流失识别，然后帮我查一下这个项目的原马在哪里，顺便检查一下这段函数的反回值是不是有点问题，还要确认一下业务逻辑是否正常，最后再把今天改动的代码完整地推到远程仓库里并验证全部测试是否都能通过。"
+        precondition(longText.count > 90 && DictationText.canCorrect(longText))
+        let longCand = "我想把语音输入改成流式识别，然后帮我查一下这个项目的源码在哪里，顺便检查一下这段函数的返回值是不是有点问题，还要确认一下业务逻辑是否正常，最后再把今天改动的代码完整地推到远程仓库里并验证全部测试是否都能通过。"
+        precondition(DictationText.validated(longCand, for: longText) == longCand)
+        let mixedInvalid = "我想把语音输入改成流式识别，然后帮我查一下这个项目的源码在哪里，顺便检查一下这段函数的返回值是不是有点问题，还要确认一下不务逻辑是否正常，最后再把今天改动的代码完整地推到远程仓库里并验证全部测试是否都能通过。"
+        precondition(DictationText.validated(mixedInvalid, for: longText) == longCand)
         let raw = "我想用流失识别。"
         precondition(DictationText.validated("我想用流式识别。", for: raw) == "我想用流式识别。")
         for candidate in [nil, "", "我想用流式识别", "我想用流式识别！", "我想用流式识字。", "我想用不式识别。"] {
@@ -171,8 +180,8 @@ struct PipelineTests {
             elapsed = start.duration(to: .now)
             received.append($0)
         }
-        try await Task.sleep(for: .milliseconds(1230))
-        precondition(received == [nil] && elapsed! >= .seconds(1) && elapsed! < .milliseconds(1100))
+        try await Task.sleep(for: .milliseconds(3230))
+        precondition(received == [nil] && elapsed! >= .seconds(3) && elapsed! < .milliseconds(3100))
         print("PASS: dictation deadline, late reply ignored", elapsed!)
         received.removeAll()
         bridge.correctDictation("取消", model: model) { received.append($0) }
@@ -546,7 +555,6 @@ struct PipelineTests {
             let env = ProcessInfo.processInfo.environment
             UserDefaults.standard.register(defaults: ["model": env["SUBPULSE_TEST_MODEL"] ?? "mlx-community/Qwen3-ASR-1.7B-8bit"])
             let settings = SettingsStore()
-            let originalDisplay = settings.mobileDisplay
             let originalAllowInput = settings.allowVoiceInput
             let mobileBoard = NSPasteboard.withUniqueName()
             defer { mobileBoard.releaseGlobally() }
@@ -584,39 +592,20 @@ struct PipelineTests {
             }
             print("Wi-Fi ready", coordinator.mobileHost)
             if checkRoutes {
-                defer { settings.mobileDisplay = originalDisplay }
-                for route in MobileDisplay.allCases {
-                    coordinator.setMobileDisplay(route)
-                    precondition(SettingsStore().mobileDisplay == route)
-                    precondition(settings.isOverlayVisible == route.showsMac)
-                    let client = Process()
-                    client.executableURL = settings.pythonExecutableURL
-                    client.arguments = ["-I", "-B", "Tests/mobile_smoke.py", coordinator.mobileHost]
-                        + (route == .mac ? ["--mac-only"] : (route == .both ? ["--mic"] : []))
-                    try client.run()
-                    var sawDraft = false, sawFinal = false
-                    for _ in 0..<900 {
-                        try await Task.sleep(for: .milliseconds(30))
-                        if let line = coordinator.overlayLine {
-                            precondition(route.showsMac && coordinator.mobileOnline)
-                            if line.isFinal && line.translatedText.contains("天气") { sawFinal = true }
-                            if !line.isFinal { sawDraft = true }
-                            if route == .both && sawFinal {
-                                coordinator.setMobileDisplay(.phone)
-                                precondition(coordinator.overlayLine == nil && !settings.isOverlayVisible)
-                                coordinator.setMobileDisplay(.both)
-                                precondition(coordinator.overlayLine == line && coordinator.mobileOnline)
-                            }
-                        }
-                        if !client.isRunning { break }
-                    }
-                    if client.isRunning { client.terminate(); preconditionFailure("test client timed out") }
-                    precondition(client.terminationStatus == 0)
-                    precondition(sawFinal == route.showsMac && sawDraft == route.showsMac)
+                let client = Process()
+                client.executableURL = settings.pythonExecutableURL
+                client.arguments = ["-I", "-B", "Tests/mobile_smoke.py", coordinator.mobileHost]
+                try client.run()
+                for _ in 0..<900 {
+                    try await Task.sleep(for: .milliseconds(30))
                     precondition(coordinator.overlayLine == nil && coordinator.history.isEmpty)
-                    precondition(coordinator.finalLine == nil && coordinator.draftLine == nil)
-                    print("PASS: display", route, "and cleanup")
+                    if !client.isRunning { break }
                 }
+                if client.isRunning { client.terminate(); preconditionFailure("test client timed out") }
+                precondition(client.terminationStatus == 0)
+                precondition(coordinator.overlayLine == nil && coordinator.history.isEmpty)
+                precondition(coordinator.finalLine == nil && coordinator.draftLine == nil)
+                print("PASS: phone captions stay on phone and cleanup")
                 var returns = 0
                 input.testReturn = {
                     precondition(target?.lowercased().contains("weather") == true || target?.contains("天气") == true)
@@ -676,7 +665,7 @@ struct PipelineTests {
                 precondition(dictated.components(separatedBy: "weather").count == 2)
                 print("PASS: Mac opt-in, dictation only, clipboard, end-of-stream flush")
                 coordinator.stopMobile()
-                precondition(settings.isOverlayVisible)
+                precondition(!settings.isOverlayVisible)
                 return
             }
             for _ in 0..<12000 {

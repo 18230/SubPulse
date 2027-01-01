@@ -91,7 +91,7 @@ public class DashboardTest {
                 assertFalse(intent.getBooleanExtra("attachClipboard", false));
                 assertNull(app.getNextStartedService());
             }
-            // Arm both one-shot capsules: explicit cancel clears both, right-swipe sends all flags & auto-resets.
+            // Clipboard is one-shot (cleared by explicit cancel & send); translate is persistent and synced with PC.
             assertFalse(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
             assertFalse(a.translatePill.createAccessibilityNodeInfo().isChecked());
             a.attachClipPill.performClick();
@@ -105,9 +105,8 @@ public class DashboardTest {
             touch(a, MotionEvent.ACTION_UP, 150, 210);
             assertEquals("cancel", app.getNextStartedService().getAction());
             assertFalse(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
-            assertFalse(a.translatePill.createAccessibilityNodeInfo().isChecked());
+            assertTrue(a.translatePill.createAccessibilityNodeInfo().isChecked());
             a.attachClipPill.performClick();
-            a.translatePill.performClick();
             touch(a, MotionEvent.ACTION_DOWN, 420, 210);
             app.getNextStartedService();
             touch(a, MotionEvent.ACTION_UP, 420, 210);
@@ -126,9 +125,9 @@ public class DashboardTest {
             assertTrue(combo.getBooleanExtra("attachClipboard", false));
             assertTrue(combo.getBooleanExtra("translateOnce", false));
             assertFalse(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
-            assertFalse(a.translatePill.createAccessibilityNodeInfo().isChecked());
+            assertTrue(a.translatePill.createAccessibilityNodeInfo().isChecked());
 
-            // A failed connection before submission restores the selection without replaying the recording.
+            // A failed connection before submission restores the one-shot clipboard selection without touching persistent translate.
             android.os.ResultReceiver retry = combo.getParcelableExtra("retry");
             assertNotNull(retry);
             retry.send(1, null);
@@ -138,6 +137,8 @@ public class DashboardTest {
             assertNull(app.getNextStartedService());
             a.attachClipPill.performClick();
             a.translatePill.performClick();
+            assertFalse(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
+            assertFalse(a.translatePill.createAccessibilityNodeInfo().isChecked());
 
             // Swipe up locks hands-free mode without stopping the service.
             touch(a, MotionEvent.ACTION_DOWN, 420, 210);
@@ -160,6 +161,8 @@ public class DashboardTest {
             a.lockedControls.getChildAt(0).performClick();
             assertEquals("cancel", app.getNextStartedService().getAction());
             assertFalse(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
+            assertTrue(a.translatePill.createAccessibilityNodeInfo().isChecked());
+            a.translatePill.performClick();
             assertFalse(a.translatePill.createAccessibilityNodeInfo().isChecked());
         }
     }
