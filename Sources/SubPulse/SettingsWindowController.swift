@@ -79,10 +79,24 @@ struct SettingsView: View {
                     Button("取消") { coordinator.cancelDownload() }
                 }
             } else if let message = coordinator.cacheError ?? coordinator.loadingMessage ?? coordinator.warningMessage {
-                Text(message).foregroundStyle(.secondary).lineLimit(2)
+                Text(message)
+                    .foregroundStyle(coordinator.cacheError != nil ? Color.orange : Color.secondary)
+                    .lineLimit(2)
             } else {
                 Text("本地双语字幕需要一个语音模型和一个翻译模型。下载完成后可离线使用。")
                     .foregroundStyle(.secondary)
+            }
+            HStack {
+                Picker("下载源", selection: $settings.modelDownloadSource) {
+                    ForEach(ModelDownloadSource.allCases) { source in
+                        Text(source.title).tag(source)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: 320)
+                .disabled(coordinator.preparingModels)
+                Spacer()
+                Button("打开模型目录") { coordinator.openModelsDirectory() }
             }
             List {
                 Section("语音识别 · Qwen3-ASR") {
@@ -242,12 +256,6 @@ struct SettingsView: View {
                 Toggle("说话时自动压低 Mac 音量", isOn: $settings.duckVolumeWhileDictating)
                     .help("手机按住语音输入期间临时降低系统输出音量，松手或断开后平滑恢复。")
 
-                Toggle("语音附带剪贴板", isOn: $settings.clipboardVoiceCombo)
-                    .help("开启后，开始说话前 15 秒内在 Mac 上复制的文字或图片会随语音一起输入。")
-
-                Toggle("电脑剪贴板同步到手机（最新 10 条）", isOn: $settings.syncClipboardToPhone)
-                    .help("开启后，在电脑上复制的文字与图片会自动同步到手机端「剪贴板」选项卡，供随时查看、复制或保存图片。")
-
                 Toggle("同步剪贴板时自动翻译（仅文本）", isOn: $settings.translateSyncedClipboard)
                     .help("开启后，电脑与手机互相发送的文本会按全局目标语言在本地翻译；图片不翻译，同语种自动跳过。手机发回电脑时，有输入框直接输入，否则写入剪贴板。")
 
@@ -264,9 +272,6 @@ struct SettingsView: View {
 
                 Toggle("口语整理", isOn: $settings.cleanDictationFillers)
                     .help("去除句子中独立的嗯、呃等停顿词，保留单独的回应和引用内容。")
-
-                Toggle("语音输入时自动翻译", isOn: $settings.translateVoiceInput)
-                    .help("开启后，手机语音输入会使用本地模型翻译为目标语言。关闭后只输入识别出的原文。")
             }
 
             Section("实时状态") {
@@ -310,7 +315,7 @@ struct SettingsView: View {
                 }
 
                 Toggle("Silero 智能人声检测", isOn: $settings.smartVAD)
-                Text("优先使用本地模型，仅在模型缺失或缓存不完整时下载。")
+                Text("仅使用本地已下载模型，未下载时请在「模型管理」页手动下载。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -354,12 +359,9 @@ struct SettingsView: View {
                         Text(opt.displayName).tag(opt)
                     }
                 }
-                Text("电脑和手机字幕使用此目标语言。手机语音输入开启自动翻译后也使用此语言。同语种自动跳过翻译。")
+                Text("电脑和手机字幕使用此目标语言。手机语音输入页打开「翻译」胶囊时也使用此语言。同语种自动跳过翻译。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-
-                Toggle("手机语音输入翻译为目标语言", isOn: $settings.translateVoiceInput)
-                    .help("开启后，手机语音输入的语言与目标语言不同时，会自动用本地模型翻译后再显示在悬浮框并输入光标处。")
 
                 Picker("翻译方式", selection: $settings.translationBackend) {
                     ForEach(TranslationBackend.allCases) { b in

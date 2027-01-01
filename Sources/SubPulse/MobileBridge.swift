@@ -44,13 +44,21 @@ final class MobileBridge {
     enum Mode: String { case system, mic, dictation }
     var onSeen: ((String) -> Void)?
     var onConnection: ((Mode?) -> Void)?
-    var onFinish: ((Bool) -> Void)?
+    struct InputOptions {
+        let pressReturn, attachClipboard, translate: Bool
+        let device, snapshot: String
+    }
+    var onOptions: ((InputOptions) -> Void)?
+    var onFinish: (() -> Void)?
+    var onCapture: ((String, String) -> ClipboardTracker.Item?)?
+    var onRelease: ((String, String) -> Void)?
     var onAudio: ((AudioFrame) -> Void)?
     var onClipPushText: ((Int64, String) -> Void)?
     var onClipPushImage: ((URL, Int) -> Void)?
     var onClipDeliverText: ((String, Bool) -> Void)?
     var onClipPin: ((String, String) -> Void)?
     var onClipUnpin: (() -> Void)?
+    var onRemoteKey: ((String) -> String?)?
     var onFailure: ((String) -> Void)?
 
     static var addresses: [String] {
@@ -118,9 +126,26 @@ final class MobileBridge {
             case "connected":
                 connection = obj["session"] as? Int ?? 0
                 onConnection?(Mode(rawValue: obj["mode"] as? String ?? "system"))
+            case "options":
+                guard connection != 0, obj["session"] as? Int == connection else { continue }
+                onOptions?(InputOptions(
+                    pressReturn: obj["pressReturn"] as? Bool ?? false,
+                    attachClipboard: obj["attachClipboard"] as? Bool ?? false,
+                    translate: obj["translate"] as? Bool ?? false,
+                    device: obj["device"] as? String ?? "",
+                    snapshot: obj["snapshot"] as? String ?? ""
+                ))
             case "finish":
-                if connection != 0, obj["session"] as? Int == connection {
-                    onFinish?(obj["pressReturn"] as? Bool ?? false)
+                if connection != 0, obj["session"] as? Int == connection { onFinish?() }
+            case "capture_clip":
+                guard let request = obj["request"] as? String, let device = obj["device"] as? String else { continue }
+                let item = onCapture?(device, request)
+                let meta = ClipboardTracker.previewPayload(for: item)
+                write(["type": "reply", "request": request, "snapshot": item == nil ? "" : request,
+                       "kind": meta.kind, "preview": meta.preview])
+            case "release_clip":
+                if let device = obj["device"] as? String, let id = obj["snapshot"] as? String {
+                    onRelease?(device, id)
                 }
             case "disconnected":
                 connection = 0
@@ -164,6 +189,13 @@ final class MobileBridge {
                 }
             case "clip_unpin":
                 onClipUnpin?()
+            case "remote_key":
+                guard let key = obj["key"] as? String, let request = obj["request"] as? String else { continue }
+                var error: String? = "按键请求已过期"
+                if let deadline = obj["deadline"] as? Double, deadline > Date().timeIntervalSince1970, let onRemoteKey {
+                    error = onRemoteKey(key)
+                }
+                write(["type": "reply", "request": request, "ok": error == nil, "message": error ?? ""])
             case "error": onFailure?(obj["message"] as? String ?? "手机服务异常")
             default: break
             }
@@ -208,6 +240,11 @@ final class MobileBridge {
             payload["original"] = original.count > 16_000 ? String(original.prefix(16_000)) + "…" : original
         }
         write(payload)
+    }
+
+    func sendTargetLabel(_ label: String) {
+        guard process != nil else { return }
+        write(["type": "target_label", "label": label])
     }
 
     func updateClipboardItem(id: Int64, text: String, original: String, translated: Bool) {

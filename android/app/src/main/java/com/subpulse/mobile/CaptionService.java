@@ -20,6 +20,7 @@ public class CaptionService extends Service {
     static volatile String inputPhase = "idle";
     static volatile String inputFeedback = "";
     static volatile String inputText = "";
+    static volatile String targetLabel = "";
     static volatile int inputCount = 0;
     static volatile float micLevel = 0f;
     static volatile boolean audioSilent = false;
@@ -38,7 +39,10 @@ public class CaptionService extends Service {
     private int retries, lastID;
     private boolean finalized, stopping, discoveredThisRun, endWithError, resultHapticPlayed;
     private volatile boolean pendingFinish;
-    private boolean requestReturn, supportsReturn, supportsBatchLength;
+    private DictationRequest request;
+    private JSONObject capabilities;
+    private boolean supportsBatchLength, submitted;
+    private ResultReceiver retry;
     private final HeldRecording recording = new HeldRecording();
     private CaptionOverlay overlay;
     private volatile long lastSound, lastVoice;
@@ -77,11 +81,19 @@ public class CaptionService extends Service {
             }
             return START_NOT_STICKY;
         }
+        // The connection can fail while the user is still holding the microphone.
+        if ("stop".equals(action) && intent.hasExtra("retry") && (stopping || !running)) {
+            ResultReceiver receiver = intent.getParcelableExtra("retry");
+            if (receiver != null && !submitted) receiver.send(1, null);
+            if (!running) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         if (stopping) return START_NOT_STICKY;
         if ("stop".equals(action)) {
             if (mode == CaptureMode.INPUT && running && (finishing || pendingFinish)) return START_NOT_STICKY;
             if (mode == CaptureMode.INPUT && running) {
-                requestReturn = intent.getBooleanExtra("pressReturn", false);
+                request = new DictationRequest(intent);
+                retry = intent.getParcelableExtra("retry");
                 if (connected && socket != null) {
                     finishInput();
                 } else {
@@ -111,7 +123,9 @@ public class CaptionService extends Service {
             status = "正在连接电脑…";
             connState = "connecting";
             discoveredThisRun = false;
-            requestReturn = supportsReturn = false;
+            request = null;
+            retry = null;
+            submitted = false;
             endWithError = false;
             pendingFinish = false;
             resultHapticPlayed = false;
@@ -251,26 +265,28 @@ public class CaptionService extends Service {
     }
 
     // The final control message follows all audio chunks in WebSocket order.
-    static String finishCommand(boolean requestReturn, boolean supportsReturn) {
-        return requestReturn && supportsReturn ? "finish_return" : "finish";
-    }
-
     private synchronized void finishInput() {
         if (finishing || stopping) return;
         finishing = true;
         micLevel = 0f;
         inputPhase = "processing";
         try { recorder.stop(); } catch (Exception ignored) {}
+        String command = request.finishCommand(capabilities);
+        if (command == null) {
+            inputFeedback = "请更新电脑端后再使用附件或翻译，本次未输入或回车";
+            stop(inputFeedback, true, "error");
+            return;
+        }
         report("正在发送整段语音…");
         WebSocket ws = socket;
         final int bytes;
         final boolean sent;
         synchronized (recording) {
             bytes = recording.byteCount();
-            String command = finishCommand(requestReturn, supportsReturn);
             if (supportsBatchLength) command += ":" + bytes;
             sent = ws != null && recording.release(ws::send) && ws.send(command);
         }
+        submitted = sent;
         if (!sent) {
             inputFeedback = "连接中断，最后一句可能未输入";
             stop("连接中断，最后一句可能未输入", true, "error");
@@ -295,7 +311,9 @@ public class CaptionService extends Service {
                         String type = obj.optString("type");
                         if ("ready".equals(type)) {
                             supportsBatchLength = obj.optBoolean("supportsBatchLength", false);
-                            supportsReturn = obj.optBoolean("supportsReturn", false);
+                            capabilities = obj;
+                            String lbl = obj.optString("targetLabel", "");
+                            if (!lbl.isEmpty()) targetLabel = lbl;
                             retries = 0;
                             lastID = 0;
                             finalized = false;
@@ -326,7 +344,9 @@ public class CaptionService extends Service {
                             if (overlay != null) overlay.show("", "已连接电脑，等待声音", false);
                         } else if (mode == CaptureMode.INPUT && "finished".equals(type)) {
                             String msg = obj.getString("message");
-                            if (requestReturn && !supportsReturn) msg += " · 电脑端暂不支持回车";
+                            if (request != null && request.enter && !msg.contains("未回车") && !msg.contains("已回车")) {
+                                msg += " · 未回车";
+                            }
                             String echoed = obj.optString("text", "");
                             String outcome = obj.optString("outcome", "");
                             inputFeedback = msg;
@@ -444,6 +464,8 @@ public class CaptionService extends Service {
         stopping = true;
         recording.discard();
         endWithError = error;
+        // After submission the host may already have inserted the text. Never replay it.
+        if (error && !submitted && retry != null) retry.send(1, null);
         if (error && mode == CaptureMode.INPUT && !resultHapticPlayed) {
             resultHapticPlayed = true;
             Haptics.resultError(this);

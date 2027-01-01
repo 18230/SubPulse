@@ -53,6 +53,18 @@ enum TargetLanguageOption: String, CaseIterable, Identifiable, Codable {
 
     var id: String { rawValue }
 
+    var shortBadge: String {
+        switch self {
+        case .simplifiedChinese: return "中文"
+        case .traditionalChinese: return "繁中"
+        case .cantonese: return "粤语"
+        case .english: return "EN"
+        case .japanese: return "JA"
+        case .korean: return "KO"
+        default: return rawValue.uppercased()
+        }
+    }
+
     var promptName: String {
         switch self {
         case .simplifiedChinese: return "简体中文"
@@ -290,33 +302,6 @@ enum SourceLanguageOption: String, CaseIterable, Identifiable, Codable {
         case .chinese: return "Chinese"
         }
     }
-
-    var localeIdentifier: String? {
-        switch self {
-        case .auto: return nil
-        case .english: return "en"
-        case .japanese: return "ja"
-        case .korean: return "ko"
-        case .french: return "fr"
-        case .german: return "de"
-        case .spanish: return "es"
-        case .chinese: return "zh-Hans"
-        }
-    }
-
-    static func inferLocaleIdentifier(from asrLanguage: String?) -> String {
-        guard let raw = asrLanguage?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) else {
-            return "en"
-        }
-        if raw.contains("japan") || raw == "ja" { return "ja" }
-        if raw.contains("korean") || raw == "ko" { return "ko" }
-        if raw.contains("french") || raw == "fr" { return "fr" }
-        if raw.contains("german") || raw == "de" { return "de" }
-        if raw.contains("spanish") || raw == "es" { return "es" }
-        if raw.contains("russian") || raw == "ru" { return "ru" }
-        if raw.contains("chinese") || raw.contains("cantonese") || raw.contains("mandarin") || raw == "zh" { return "zh-Hans" }
-        return "en"
-    }
 }
 
 enum LatencyMode: String, CaseIterable, Identifiable, Codable {
@@ -455,6 +440,27 @@ struct SubtitleEntry: Identifiable, Equatable {
     }
 }
 
+enum ModelDownloadSource: String, CaseIterable, Identifiable, Codable {
+    case official = "official"
+    case hfMirror = "hf-mirror"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .official: return "官方源（Hugging Face）"
+        case .hfMirror: return "国内镜像（hf-mirror.com）"
+        }
+    }
+
+    var endpoint: String? {
+        switch self {
+        case .official: return nil
+        case .hfMirror: return "https://hf-mirror.com"
+        }
+    }
+}
+
 enum EngineStatus: Equatable {
     case idle
     case starting
@@ -471,13 +477,6 @@ enum EngineStatus: Equatable {
         case .ready(let model): return "就绪（\(model)）"
         case .running: return "实时监听中"
         case .error(let err): return "出错：\(err)"
-        }
-    }
-
-    var isBusy: Bool {
-        switch self {
-        case .starting, .loadingModel: return true
-        default: return false
         }
     }
 }

@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings: settings
         )
         coordinator.onDeviceRequest = { [weak self] in self?.settingsController.show() }
+        coordinator.onMissingModels = { [weak self] in self?.settingsController.show() }
         statusBarController = StatusBarController(coordinator: coordinator, settings: settings)
 
         overlayController.onOpenHistory = { [weak self] in self?.historyController.show() }

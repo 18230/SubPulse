@@ -20,4 +20,6 @@ uv pip install --python "$VENV_DIR/bin/python" --no-deps --reinstall \
   "https://files.pythonhosted.org/packages/82/9f/de0f97f5f59cef6335c5a22ce9f262da0f1743f70e7ab080286f5fb3bdee/mlx_metal-0.32.5-py3-none-macosx_14_0_arm64.whl"
 uv pip install --python "$VENV_DIR/bin/python" --no-deps silero-vad==6.3
 
+mkdir -p "$ROOT_DIR/.build"
+swift "$ROOT_DIR/scripts/dictation_sounds.swift" > "$ROOT_DIR/.build/dictation_sounds.txt"
 echo "==> Done! Python environment ready at $VENV_DIR/bin/python"

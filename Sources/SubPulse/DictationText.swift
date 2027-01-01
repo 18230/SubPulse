@@ -5,7 +5,43 @@ enum DictationText {
     private static let protected = try! NSRegularExpression(
         pattern: #"“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|[a-zA-Z]+://[^\s，。！？]+|[a-zA-Z0-9_.+-]+@[a-zA-Z0-9_.-]+\.[a-zA-Z]+"#)
 
-    static func prepare(_ raw: String, numbers: Bool, fillers: Bool) -> String {
+    static func canCorrect(_ text: String) -> Bool {
+        (2...90).contains(text.count) && text.range(of: #"[一-鿿]"#, options: .regularExpression) != nil
+    }
+
+    // Treat a worker response as a bounded edit, never as an arbitrary replacement.
+    static func validated(_ candidate: String?, for text: String) -> String {
+        guard let candidate, candidate != text, text.count == candidate.count else { return text }
+        let protectedChars = "零一二三四五六七八九十百千万亿两〇不没别无非未勿"
+        var first: Int?
+        for (i, pair) in zip(text, candidate).enumerated() where pair.0 != pair.1 {
+            if first == nil { first = i }
+            guard let first, i - first <= 1 else { return text }
+            for c in [pair.0, pair.1] {
+                guard c.unicodeScalars.count == 1, let u = c.unicodeScalars.first,
+                      (0x4e00...0x9fff).contains(u.value), !protectedChars.contains(c) else { return text }
+            }
+        }
+        return candidate
+    }
+
+    static func technicalSpacing(_ text: String) -> String {
+        guard text.contains("Git Hub") || text.contains("Open AI"),
+              text.range(of: #"保持|不改|别改|不要|空格|原样|两个|分开|字段|引号|我说|名称|文件|变量|命令|字母|https?://|@|[“”「」_"]"#,
+                         options: .regularExpression) == nil else { return text }
+        var result = text
+        if text.range(of: "仓库|代码|项目|推到|提交|README", options: .regularExpression) != nil {
+            result = result.replacingOccurrences(of: #"(?<![A-Za-z0-9])Git Hub(?![A-Za-z0-9])"#,
+                                                 with: "GitHub", options: .regularExpression)
+        }
+        if text.range(of: "模型|接口|API", options: .regularExpression) != nil {
+            result = result.replacingOccurrences(of: #"(?<![A-Za-z0-9])Open AI(?![A-Za-z0-9])"#,
+                                                 with: "OpenAI", options: .regularExpression)
+        }
+        return result
+    }
+
+    static func prepare(_ raw: String, numbers: Bool, fillers: Bool, plain: Bool = false) -> String {
         guard numbers || fillers else { return raw }
         let source = raw as NSString
         var offset = 0, result = ""
@@ -24,7 +60,7 @@ enum DictationText {
                     of: #"(^|[，,。！？；\s])那个[，,、\s]+(?=我|你|咱们|请|能不能|可以|麻烦)"#,
                     with: "$1", options: .regularExpression)
             }
-            return numbers ? formatNumbers(text) : text
+            return numbers ? formatNumbers(text, plain: plain) : text
         }
         for match in protected.matches(in: raw, range: NSRange(location: 0, length: source.length)) {
             result += clean(source.substring(with: NSRange(location: offset, length: match.range.location - offset)))
@@ -53,7 +89,7 @@ enum DictationText {
         return result.isEmpty ? nil : result
     }
 
-    private static func formatNumbers(_ raw: String) -> String {
+    private static func formatNumbers(_ raw: String, plain: Bool) -> String {
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.numberStyle = .spellOut
@@ -104,6 +140,9 @@ enum DictationText {
             }
             guard var value = integer(first) else { return nil }
             if parts.count == 2 {
+                if plain, token == "一点一", suffix.hasPrefix("点") || suffix.hasPrefix("滴") || suffix.hasPrefix("下") {
+                    return nil
+                }
                 guard !suffix.hasPrefix("刻"), !suffix.hasPrefix("分钟"),
                       let decimals = digits(parts[1]) else { return nil }
                 value += "." + decimals

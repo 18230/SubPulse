@@ -99,7 +99,7 @@ struct DictationIntegrity {
     }
 
     var complete: Bool {
-        !invalid && accepted == expected.count && !(translationFallback && expected.count > 1)
+        !invalid && accepted == expected.count && !translationFallback
     }
 }
 

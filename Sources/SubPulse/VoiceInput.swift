@@ -754,6 +754,46 @@ final class VoiceInput {
         return true
     }
 
+    enum RemoteKey: String {
+        case undo, backspace
+        case enter = "return"
+    }
+
+    func sendRemoteKey(_ key: RemoteKey) -> (ok: Bool, message: String) {
+        guard Self.trusted else { return (false, "ax_not_trusted") }
+        switch inspectFocus() {
+        case .protected:
+            return (false, "secure_field")
+        case .unavailable(let reason, _, _):
+            return (false, reason)
+        case .editable(let field, _, _, _, _):
+            guard isStillFocused(field) else { return (false, "focus_lost") }
+            let code: CGKeyCode
+            let flags: CGEventFlags
+            switch key {
+            case .undo:
+                code = 6 // kVK_ANSI_Z
+                flags = .maskCommand
+            case .backspace:
+                code = 51 // kVK_Delete
+                flags = []
+            case .enter:
+                code = 36 // kVK_Return
+                flags = []
+            }
+            let source = CGEventSource(stateID: .privateState)
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
+                return (false, "event_create_failed")
+            }
+            down.flags = flags
+            up.flags = flags
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            return (true, "ok")
+        }
+    }
+
     func rememberDictationTarget() {
         dictationTarget = nil
         guard insert == nil, Self.trusted,

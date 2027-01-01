@@ -292,6 +292,8 @@ class MTEngine:
         self.tokenizer = None
         self.sampler = None
         self.model_id: Optional[str] = None
+        self.corrector = None
+        self.model_path = None
 
     def load(self, model_id: str) -> float:
         model_id = (model_id or DEFAULT_MT_MODEL).strip()
@@ -326,6 +328,8 @@ class MTEngine:
         self.model = model
         self.tokenizer = tokenizer
         self.sampler = sampler
+        self.corrector = None
+        self.model_path = path
         self.model_id = model_id
         elapsed = time.perf_counter() - t0
         emit(
@@ -337,6 +341,20 @@ class MTEngine:
             }
         )
         return elapsed
+
+    def prepare_dictation(self):
+        if self.model is None or self.corrector is not None:
+            return
+        from dictation_correction import Corrector
+        ranker = Corrector(self.model, self.model_path)
+        ranker.correct("这是一次音频测式。", time.monotonic() + 3)
+        self.corrector = ranker
+
+    def correct_dictation(self, text, model_id, expires):
+        remaining = min(1.0, expires - time.time())
+        if remaining <= 0 or self.corrector is None or model_id != self.model_id:
+            return text
+        return self.corrector.correct(text, time.monotonic() + remaining)
 
     def translate(self, text: str, context: str = "", target_lang: str = "简体中文", source_lang: str = "") -> tuple[str, int]:
         cleaned = (text or "").strip()
@@ -386,7 +404,8 @@ class MTEngine:
         if "\n" in translated:
             translated = translated.splitlines()[0].strip()
         translated = translated.strip('"').strip("“”").strip()
-        return translated or cleaned, elapsed_ms
+        # Let the caller decide whether falling back to the source is safe.
+        return translated, elapsed_ms
 
 
 def run_server() -> None:
@@ -418,6 +437,19 @@ def run_server() -> None:
                 asr.load(req.get("model") or DEFAULT_ASR_MODEL)
             elif cmd == "load_mt":
                 mt.load(req.get("model") or DEFAULT_MT_MODEL)
+            elif cmd == "prepare_dictation":
+                try:
+                    mt.prepare_dictation()
+                except Exception as exc:
+                    print(f"[dictation unavailable] {type(exc).__name__}", file=sys.stderr, flush=True)
+                emit({"event": "dictation_ready", "model": mt.model_id, "ready": mt.corrector is not None})
+            elif cmd == "correct_dictation":
+                text = req.get("text", "")
+                try:
+                    text = mt.correct_dictation(text, req.get("model"), req.get("expires", 0))
+                except Exception as exc:
+                    print(f"[dictation fallback] {type(exc).__name__}", file=sys.stderr, flush=True)
+                emit({"event": "corrected", "id": req.get("id"), "text": text})
             elif cmd == "translate":
                 text = req.get("text", "")
                 ctx = req.get("context", "")

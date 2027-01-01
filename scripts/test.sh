@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build
+if [[ scripts/dictation_sounds.swift -nt .build/dictation_sounds.txt ]]; then
+  swift scripts/dictation_sounds.swift > .build/dictation_sounds.txt
+fi
 swiftc -D PIPELINE_TESTS -swift-version 6 -target arm64-apple-macos14.0 -parse-as-library \
   -framework CoreAudio -framework AudioToolbox \
   Sources/SubPulse/{Models,MobileBridge,VoiceInput,DictationExtras,ModelDownload,VoiceDetector,Dictation,DictationText,SpeechPipeline,SettingsStore,AudioCaptureService,ASRBridge,TranslationService,SubtitleCoordinator}.swift \

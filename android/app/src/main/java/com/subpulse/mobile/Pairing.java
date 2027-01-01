@@ -110,12 +110,6 @@ final class Pairing {
         }
     }
 
-    Pairing withHost(String newHost) {
-        String trimmed = newHost == null ? "" : newHost.trim();
-        if (!isValidPrivateHost(trimmed)) throw new IllegalArgumentException("无效的局域网 IP");
-        return new Pairing("subpulse://" + trimmed + ":" + PORT + "/" + pin + "/" + token, platform);
-    }
-
     String toUri() {
         return "subpulse://" + host + ":" + PORT + "/" + pin + "/" + token;
     }

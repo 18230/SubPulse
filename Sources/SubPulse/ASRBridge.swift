@@ -22,6 +22,7 @@ struct ASRTranscriptionOutput: Sendable {
 
 @MainActor
 final class ASRBridge {
+    private static let correctionBudgetMs = 1_000
     private let writer = DispatchQueue(label: "com.subpulse.engine.writer", qos: .userInitiated)
     private var generation = 0
     private var process: Process?
@@ -30,6 +31,9 @@ final class ASRBridge {
     private var isStarted = false
     private(set) var loadedModel: String?
     private(set) var loadedMTModel: String?
+    private(set) var dictationModel: String?
+    private var correction: (id: String, deadline: ContinuousClock.Instant, completion: (String?) -> Void)?
+    private var correctionTimeout: Task<Void, Never>?
 
     var onCache: (([ModelCacheItem]?, String?) -> Void)?
     var onReady: (() -> Void)?
@@ -117,6 +121,8 @@ final class ASRBridge {
                 self?.isStarted = false
                 self?.loadedModel = nil
                 self?.loadedMTModel = nil
+                self?.dictationModel = nil
+                self?.cancelCorrection()
                 self?.process = nil
                 self?.stdinHandle = nil
                 self?.onTerminated?(status)
@@ -144,10 +150,47 @@ final class ASRBridge {
 
     func loadMTModel(_ modelId: String) throws {
         try startIfNeeded()
+        dictationModel = nil
         send([
             "cmd": "load_mt",
             "model": modelId
         ])
+    }
+
+    func prepareDictation() {
+        guard let model = loadedMTModel, dictationModel != model else { return }
+        send(["cmd": "prepare_dictation"])
+    }
+
+    // The engine can still be finishing an inference when the UI deadline expires.
+    // A late, duplicate or cancelled reply must never reach a later input session.
+    func correctDictation(_ text: String, model: String, completion: @escaping (String?) -> Void) {
+        guard isStarted, dictationModel == model, loadedMTModel == model, correction == nil else {
+            completion(nil)
+            return
+        }
+        let id = UUID().uuidString
+        let deadline = ContinuousClock.now + .milliseconds(Self.correctionBudgetMs)
+        correction = (id, deadline, completion)
+        correctionTimeout = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, tolerance: .zero, clock: .continuous) }
+            catch { return }
+            self?.finishCorrection(id, text: nil)
+        }
+        send(["cmd": "correct_dictation", "id": id, "text": text, "model": model,
+              "expires": Date().timeIntervalSince1970 + Double(Self.correctionBudgetMs) / 1000])
+    }
+
+    func cancelCorrection() {
+        correctionTimeout?.cancel()
+        correctionTimeout = nil
+        correction = nil
+    }
+
+    private func finishCorrection(_ id: String, text: String?) {
+        guard let request = correction, request.id == id else { return }
+        cancelCorrection()
+        request.completion(ContinuousClock.now < request.deadline ? text : nil)
     }
 
     func transcribe(
@@ -172,6 +215,8 @@ final class ASRBridge {
     }
 
     func stop() {
+        cancelCorrection()
+        dictationModel = nil
         guard let proc = process else { return }
         if proc.isRunning {
             send(["cmd": "quit"])
@@ -253,6 +298,14 @@ final class ASRBridge {
                 loadedModel = model
             }
             onLoaded?(kind, model, elapsed)
+        case "dictation_ready":
+            if let model = obj["model"] as? String, model == loadedMTModel {
+                dictationModel = obj["ready"] as? Bool == true ? model : nil
+            }
+        case "corrected":
+            if let id = obj["id"] as? String {
+                finishCorrection(id, text: obj["text"] as? String)
+            }
         case "translated":
             if let seq = obj["seq"] as? Int {
                 onTranslation?(seq, obj["translated"] as? String ?? "", obj["mt_elapsed_ms"] as? Int ?? 0)

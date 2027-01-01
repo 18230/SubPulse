@@ -51,6 +51,7 @@ final class SubtitleCoordinator: ObservableObject {
                 try await prepareModels(id.map { [$0] } ?? requiredModels)
                 if let id { selectModel(id) }
                 status = .idle
+                syncMobileModel()
             } catch {
                 status = .idle
                 cacheError = error is CancellationError ? "已取消下载，可重新下载。" : error.localizedDescription
@@ -59,6 +60,28 @@ final class SubtitleCoordinator: ObservableObject {
     }
 
     func cancelDownload() { downloader?.cancel() }
+
+    private func ensureModelsCached(_ ids: [String], revealSettings: Bool = true) async throws {
+        try await readInventory()
+        let missing = ids.filter { id in !cacheItems.contains(where: { $0.id == id && $0.ready }) }
+        guard missing.isEmpty else {
+            let names = missing.map { $0.components(separatedBy: "/").last ?? $0 }.joined(separator: "、")
+            let msg = "缺少本地模型（\(names)），请在「模型管理」中手动下载。"
+            cacheError = msg
+            selectedSettingsTab = 0
+            if revealSettings { onMissingModels?() }
+            throw NSError(domain: "SubPulse.Cache", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: msg
+            ])
+        }
+    }
+
+    func openModelsDirectory() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/SubPulse/Models", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
 
     private func prepareModels(_ ids: [String]) async throws {
         guard !preparingModels else { throw CancellationError() }
@@ -141,13 +164,16 @@ final class SubtitleCoordinator: ObservableObject {
     private let logQueue = DispatchQueue(label: "com.subpulse.logs", qos: .utility)
 
     private var levelCancellable: AnyCancellable?
+    private var targetLangCancellable: AnyCancellable?
+    private var mobileModelCancellable: AnyCancellable?
     private var currentLoadedModelId: String?
     private var currentLoadedMTModelId: String?
+    private var pendingMobileMTModel: String?
 
-    init(settings: SettingsStore, voiceInput: VoiceInput? = nil, audioDucker: AudioDucker? = nil, clipboardTracker: ClipboardRecencyTracker? = nil) {
+    init(settings: SettingsStore, voiceInput: VoiceInput? = nil, audioDucker: AudioDucker? = nil, clipboardTracker: ClipboardTracker? = nil) {
         self.voiceInput = voiceInput ?? VoiceInput()
         self.audioDucker = audioDucker ?? AudioDucker()
-        self.clipboardTracker = clipboardTracker ?? ClipboardRecencyTracker()
+        self.clipboardTracker = clipboardTracker ?? ClipboardTracker()
         self.settings = settings
         self.voiceInput.onInternalBoardWrite = { [weak self] changeCount in
             self?.clipboardTracker.markInternalWrite(changeCount)
@@ -168,6 +194,17 @@ final class SubtitleCoordinator: ObservableObject {
             .sink { [weak self] val in
                 self?.audioLevel = val
             }
+        self.targetLangCancellable = settings.$targetLanguage
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] lang in
+                self?.mobile?.sendTargetLabel(lang.shortBadge)
+            }
+        self.mobileModelCancellable = settings.$selectedMTModel
+            .combineLatest(settings.$translationBackend)
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncMobileModel() }
 
         audioService.onPCMChunk = { [weak self] chunk in
             self?.handleIncomingPCM(chunk)
@@ -193,6 +230,7 @@ final class SubtitleCoordinator: ObservableObject {
     @Published private(set) var pendingDevices: [MobileBridge.Device] = []
     @Published private(set) var trustedDevices: [MobileBridge.Device] = []
     var onDeviceRequest: (() -> Void)?
+    var onMissingModels: (() -> Void)?
 
     func decideDevice(_ device: MobileBridge.Device, action: String) {
         mobile?.decide(device, action: action)
@@ -213,8 +251,8 @@ final class SubtitleCoordinator: ObservableObject {
         didSet {
             settings.allowVoiceInput = allowVoiceInput
             mobile?.allowInput(allowVoiceInput)
+            if !allowVoiceInput { clipboardTracker.retainSnapshots(for: []) }
             if !allowVoiceInput && isDictating {
-                pendingClipboard = nil
                 audioDucker.restore()
                 resetPipeline()
             }
@@ -224,15 +262,18 @@ final class SubtitleCoordinator: ObservableObject {
     @Published private(set) var lastInputDetail = ""
     private let voiceInput: VoiceInput
     private let audioDucker: AudioDucker
-    private let clipboardTracker: ClipboardRecencyTracker
+    private let clipboardTracker: ClipboardTracker
     private enum ComboKind { case text, image }
-    private var pendingClipboard: ClipboardRecencyTracker.RecentClipboard?
+    private var pendingClipboard: ClipboardTracker.Item?
     private var comboKindThisSession: ComboKind?
     private enum ClipTranslateTarget { case toPhone, toMac }
     private var nextClipTranslateSeq = -1
     private var pendingClipTranslations: [Int: (id: Int64, text: String, target: ClipTranslateTarget)] = [:]
     private var finishingInput = false
+    private var correctingInput = false
     private var requestReturn = false
+    private var requestClipboard = false
+    private var requestTranslate = false
     private var returnTask: Task<Void, Never>?
     private var dictation = DictationBuffer()
     private var detectorDrain: Task<Void, Never>?
@@ -244,10 +285,15 @@ final class SubtitleCoordinator: ObservableObject {
     private var integrity = DictationIntegrity()
 
     private func discardStagedInput() {
+        asrBridge?.cancelCorrection()
+        correctingInput = false
         detectorDrain?.cancel()
         detectorDrain = nil
         dictation = DictationBuffer()
         requestReturn = false
+        requestClipboard = false
+        pendingClipboard = nil
+        requestTranslate = false
         returnTask?.cancel()
         returnTask = nil
         stagedSpeech = ""
@@ -352,7 +398,7 @@ final class SubtitleCoordinator: ObservableObject {
         refreshAddresses()
         guard !mobileHost.isEmpty, settings.translationBackend != .openAICompatible else { return }
         appendLog("启动时自动开启手机服务 (\(mobileHost))")
-        startMobile()
+        startMobile(autoLaunched: true)
     }
 
     private func resetMobileSeenExpiry() {
@@ -367,7 +413,7 @@ final class SubtitleCoordinator: ObservableObject {
         }
     }
 
-    func startMobile(reset: Bool = false) {
+    func startMobile(reset: Bool = false, autoLaunched: Bool = false) {
         guard !preparingModels, !starting, !demoRunning, !mobileMode, !mobileHost.isEmpty else { return }
         guard settings.translationBackend != .openAICompatible else {
             mobileMessage = "手机音频只在本机处理，请在「翻译与术语」选择本地翻译或仅转写。"
@@ -376,13 +422,13 @@ final class SubtitleCoordinator: ObservableObject {
         starting = true
         mobileMode = true
         warningMessage = nil
-        mobileMessage = "正在准备本地模型…"
+        mobileMessage = "正在检查本地模型…"
         if !isListening { status = .starting }
         let token = session
         Task { [self] in
             defer { if token == session { starting = false } }
             do {
-                try await prepareModels(requiredModels)
+                try await ensureModelsCached(requiredModels, revealSettings: !autoLaunched)
                 guard token == session, mobileMode else { return }
                 reloadModelIfNeeded()
                 reloadMTModelIfNeeded()
@@ -394,6 +440,7 @@ final class SubtitleCoordinator: ObservableObject {
                 }
                 guard token == session, mobileMode else { return }
                 guard modelsReady else { stopMobile("模型加载超时"); return }
+                if settings.translationBackend == .localHyMT { asrBridge?.prepareDictation() }
                 let server = MobileBridge()
                 mobile = server
                 server.onDevices = { [weak self] requests, trusted in
@@ -401,6 +448,7 @@ final class SubtitleCoordinator: ObservableObject {
                     let showRequest = self.pendingDevices.isEmpty && !requests.isEmpty
                     self.pendingDevices = requests
                     self.trustedDevices = trusted
+                    self.clipboardTracker.retainSnapshots(for: Set(trusted.map(\.id)))
                     if showRequest {
                         self.selectedSettingsTab = 1
                         self.onDeviceRequest?()
@@ -409,6 +457,7 @@ final class SubtitleCoordinator: ObservableObject {
                 server.onReady = { [weak self] in
                     guard let self else { return }
                     self.clipboardTracker.start()
+                    self.mobile?.sendTargetLabel(self.settings.targetLanguage.shortBadge)
                     self.mobile?.allowInput(self.allowVoiceInput)
                     self.mobileReady = true
                     self.mobileMessage = self.mobilePeerIP.isEmpty ? "服务已开启，等待手机" : "手机已连接（\(self.mobilePeerIP)）"
@@ -426,7 +475,6 @@ final class SubtitleCoordinator: ObservableObject {
                 server.onConnection = { [weak self] source in
                     guard let self else { return }
                     let keepPreview = self.isDictating && !self.lastDictatedText.isEmpty
-                    self.discardStagedInput()
                     let connected = source != nil
                     self.mobileOnline = connected
                     self.mobileSource = source
@@ -434,22 +482,13 @@ final class SubtitleCoordinator: ObservableObject {
                     self.audioLevel = 0
                     if connected {
                         self.mobileSeenExpiry?.cancel()
-                        self.clearMobileLine()
-                        self.voiceInput.reset()
-                        self.finishingInput = false
-                        self.inputResult = "未识别到语音"
-                        self.inputCounts = (0, 0, 0, 0)
-                        self.comboKindThisSession = nil
-                        self.lastDictatedText = ""
-                        self.lastInputDetail = ""
                         if source == .dictation && self.allowVoiceInput {
-                            self.pendingClipboard = self.settings.clipboardVoiceCombo ? self.clipboardTracker.recentItem() : nil
                             if self.settings.duckVolumeWhileDictating { self.audioDucker.duck() }
                         } else {
-                            self.pendingClipboard = nil
                             self.audioDucker.restore()
                         }
                         if self.isListening {
+                            self.resetVoiceInput(clearMobile: true)
                             // Preserve desktop subtitles, context, timeline, and in-flight API calls while phone takes priority.
                             if self.activeDesktopState == nil {
                                 self.activeDesktopState = DesktopSnapshot(
@@ -461,9 +500,7 @@ final class SubtitleCoordinator: ObservableObject {
                                     cachedAPI: self.cachedAPI
                                 )
                             }
-                            self.detector?.stop()
-                            self.detector = nil
-                            self.detectorFailed = false
+                            self.stopDetector()
                             self.switchSpeechQueue(to: SpeechQueue())
                             self.segmenter = SpeechSegmenter()
                             self.draftLine = nil
@@ -473,28 +510,10 @@ final class SubtitleCoordinator: ObservableObject {
                             self.resetPipeline(clearMobile: true)
                         }
                         if source == .dictation { self.voiceInput.rememberDictationTarget() }
-                    } else if let saved = self.activeDesktopState, self.isListening {
-                        self.pendingClipboard = nil
-                        self.audioDucker.restore()
-                        // Seamlessly resume desktop listening right where it paused.
-                        self.detector?.stop()
-                        self.detector = nil
-                        self.detectorFailed = false
-                        self.switchSpeechQueue(to: saved.queue)
-                        self.segmenter = saved.segmenter
-                        self.draftLine = saved.draftLine
-                        self.draftID = saved.draftID
-                        self.cachedMT = saved.cachedMT
-                        self.cachedAPI = saved.cachedAPI
-                        self.activeDesktopState = nil
-                        self.finishingInput = false
-                        self.isSpeechActive = self.segmenter.active
-                        self.pump()
-                        if !keepPreview { self.clearMobileLine() }
                     } else {
-                        self.pendingClipboard = nil
                         self.audioDucker.restore()
-                        self.resetPipeline(clearMobile: !keepPreview)
+                        self.resumeDesktop(clearMobile: !keepPreview)
+                        self.syncMobileModel()
                     }
                     switch source {
                     case .dictation:
@@ -507,17 +526,29 @@ final class SubtitleCoordinator: ObservableObject {
                         self.mobileMessage = self.mobilePeerIP.isEmpty ? "服务已开启，等待手机" : "手机已连接（\(self.mobilePeerIP)）"
                         if !self.mobilePeerIP.isEmpty { self.resetMobileSeenExpiry() }
                     }
-                    if connected {
-                        self.status = .running
-                        self.startDetector()
-                    } else if self.isListening {
+                    if connected || self.isListening {
                         self.status = .running
                         self.startDetector()
                     } else {
                         self.status = .ready(self.currentLoadedModelId.map { self.shortModelName($0) } ?? "就绪")
                     }
                 }
-                server.onFinish = { [weak self] pressReturn in self?.finishVoiceInput(pressReturn: pressReturn) }
+                server.onCapture = { [weak self] device, id in
+                    guard let self, self.allowVoiceInput else { return nil }
+                    return self.clipboardTracker.capture(device: device, id: id)
+                }
+                server.onRelease = { [weak self] device, id in
+                    _ = self?.clipboardTracker.take(device: device, id: id)
+                }
+                server.onOptions = { [weak self] options in
+                    guard let self, self.isDictating, self.allowVoiceInput, !self.finishingInput else { return }
+                    self.requestReturn = options.pressReturn
+                    self.requestClipboard = options.attachClipboard
+                    self.requestTranslate = options.translate
+                    self.pendingClipboard = options.attachClipboard
+                        ? self.clipboardTracker.take(device: options.device, id: options.snapshot) : nil
+                }
+                server.onFinish = { [weak self] in self?.finishVoiceInput() }
                 server.onAudio = { [weak self] frame in
                     guard let self, self.mobileOnline, !self.finishingInput,
                           !self.isDictating || self.allowVoiceInput else { return }
@@ -539,22 +570,47 @@ final class SubtitleCoordinator: ObservableObject {
                 server.onClipUnpin = { [weak self] in
                     self?.unpinOverlay()
                 }
+                server.onRemoteKey = { [weak self] raw in
+                    guard let self else { return "电脑服务未就绪" }
+                    return self.handleRemoteKey(raw)
+                }
                 server.onFailure = { [weak self] message in self?.stopMobile(message) }
                 try server.start(settings: settings, host: mobileHost, reset: reset, allowInput: allowVoiceInput)
             } catch {
-                if token == session { stopMobile(error.localizedDescription) }
+                if token == session {
+                    if autoLaunched, (error as NSError).domain == "SubPulse.Cache", (error as NSError).code == 2 {
+                        stopMobile("")
+                        mobileMessage = "缺少本地模型，请先在「模型管理」手动下载"
+                    } else {
+                        stopMobile(error.localizedDescription)
+                    }
+                }
             }
         }
     }
 
-    func stopMobile(_ message: String = "") {
-        guard mobileMode else { return }
-        if !isListening { cancelDownload() }
-        pendingClipboard = nil
-        pendingClipTranslations.removeAll()
+    private func resumeDesktop(clearMobile: Bool) {
+        guard let saved = activeDesktopState, isListening else {
+            resetPipeline(clearMobile: clearMobile)
+            return
+        }
         discardStagedInput()
+        stopDetector()
+        switchSpeechQueue(to: saved.queue)
+        segmenter = saved.segmenter
+        draftLine = saved.draftLine
+        draftID = saved.draftID
+        cachedMT = saved.cachedMT
+        cachedAPI = saved.cachedAPI
+        activeDesktopState = nil
+        isSpeechActive = segmenter.active
+        if clearMobile { clearMobileLine() }
+        pump()
+    }
+
+    private func closeMobileService() {
+        pendingClipTranslations.removeAll()
         clipboardTracker.stop()
-        audioDucker.restore()
         mobileSeenExpiry?.cancel()
         mobileSeenExpiry = nil
         mobile?.stop()
@@ -562,35 +618,25 @@ final class SubtitleCoordinator: ObservableObject {
         mobileReady = false
         pendingDevices.removeAll()
         trustedDevices.removeAll()
-        let wasOnline = mobileOnline
         mobileMode = false
         mobileOnline = false
         mobilePeerIP = ""
         mobileSource = nil
+    }
+
+    func stopMobile(_ message: String = "") {
+        guard mobileMode else { return }
+        if !isListening { cancelDownload() }
+        let wasOnline = mobileOnline
+        audioDucker.restore()
+        closeMobileService()
         mobileMessage = message
         if wasOnline {
-            if let saved = activeDesktopState, isListening {
-                detector?.stop()
-                detector = nil
-                detectorFailed = false
-                switchSpeechQueue(to: saved.queue)
-                segmenter = saved.segmenter
-                draftLine = saved.draftLine
-                draftID = saved.draftID
-                cachedMT = saved.cachedMT
-                cachedAPI = saved.cachedAPI
-                activeDesktopState = nil
-                finishingInput = false
-                isSpeechActive = segmenter.active
-                clearMobileLine()
-                pump()
-                startDetector()
-            } else {
-                resetPipeline()
-                audioLevel = 0
-                if isListening { startDetector() }
-            }
+            resumeDesktop(clearMobile: true)
+            audioLevel = 0
+            if isListening { startDetector() }
         } else {
+            discardStagedInput()
             clearMobileLine()
         }
         if !isListening {
@@ -621,7 +667,7 @@ final class SubtitleCoordinator: ObservableObject {
         appendLog("开始实时监听 (source=\(settings.audioSource.rawValue), model=\(settings.selectedModel.shortName), translate=\(settings.translationBackend.rawValue))")
 
         do {
-            try await prepareModels(requiredModels)
+            try await ensureModelsCached(requiredModels)
             guard token == session else { return }
             status = .starting
             try ensureBridgeReady()
@@ -719,6 +765,22 @@ final class SubtitleCoordinator: ObservableObject {
         }
     }
 
+    // A connected phone must finish its utterance before a model switch.
+    // Selecting an uncached model never initiates a download here.
+    private func syncMobileModel() {
+        let model = settings.selectedMTModel.rawValue
+        guard mobileMode, mobileReady, !mobileOnline, pendingMobileMTModel == nil,
+              settings.translationBackend == .localHyMT,
+              cacheItems.contains(where: { $0.id == model && $0.ready }) else { return }
+        if currentLoadedMTModelId == model {
+            asrBridge?.prepareDictation()
+        } else {
+            pendingMobileMTModel = model
+            reloadMTModelIfNeeded()
+            if case .error = status { pendingMobileMTModel = nil }
+        }
+    }
+
     func switchAudioSource(_ source: AudioSourceOption) {
         guard !mobileOnline else { return }
         settings.audioSource = source
@@ -731,12 +793,9 @@ final class SubtitleCoordinator: ObservableObject {
     }
 
     func shutdown() {
-        pendingClipboard = nil
-        pendingClipTranslations.removeAll()
-        discardStagedInput()
-        clipboardTracker.stop()
+        // Finish any in-progress volume ramp before the app exits.
         audioDucker.restore(immediately: true)
-        stopMobile()
+        closeMobileService()
         cancelDownload()
         resetPipeline()
         audioService.stop()
@@ -764,7 +823,7 @@ final class SubtitleCoordinator: ObservableObject {
         Task {
             defer { if session == token { demoRunning = false } }
             do {
-                try await prepareModels(requiredModels)
+                try await ensureModelsCached(requiredModels)
                 guard session == token else { return }
                 try ensureBridgeReady()
                 reloadModelIfNeeded()
@@ -864,6 +923,8 @@ final class SubtitleCoordinator: ObservableObject {
             if !self.cacheItems.isEmpty { self.refreshCache() }
             if kind == "mt" {
                 self.currentLoadedMTModelId = modelId
+                self.pendingMobileMTModel = nil
+                self.syncMobileModel()
                 self.appendLog("翻译模型加载完成：\(modelId)（\(String(format: "%.1f", elapsed))s）")
             } else {
                 self.currentLoadedModelId = modelId
@@ -901,7 +962,7 @@ final class SubtitleCoordinator: ObservableObject {
                     if pending.target == .toMac {
                         let result = self.voiceInput.insertClipboardText(pending.text)
                         self.appendLog("手机剪贴板翻译失败已回退原文: \(result.rawValue), \(msg)")
-                    } else if self.mobileMode, self.settings.syncClipboardToPhone {
+                    } else if self.mobileMode {
                         self.mobile?.sendClipboardText(text: pending.text)
                         self.appendLog("剪贴板翻译失败已回退原文: \(msg)")
                     }
@@ -918,6 +979,7 @@ final class SubtitleCoordinator: ObservableObject {
                 }
             }
             if seq == nil {
+                self.pendingMobileMTModel = nil
                 self.loadingMessage = nil
                 self.status = .error(msg)
                 if self.cacheBusy { self.cacheBusy = false; self.cacheError = msg }
@@ -938,6 +1000,7 @@ final class SubtitleCoordinator: ObservableObject {
             if self.mobileMode { self.stopMobile("本地推理引擎已退出") }
             self.currentLoadedModelId = nil
             self.currentLoadedMTModelId = nil
+            self.pendingMobileMTModel = nil
             self.resetPipeline()
             if self.isListening || self.starting {
                 self.starting = false
@@ -960,7 +1023,13 @@ final class SubtitleCoordinator: ObservableObject {
         (settings.translationBackend != .localHyMT || currentLoadedMTModelId == settings.selectedMTModel.rawValue)
     }
 
-    private func resetPipeline(clearMobile: Bool = true) {
+    private func stopDetector() {
+        detector?.stop()
+        detector = nil
+        detectorFailed = false
+    }
+
+    private func resetVoiceInput(clearMobile: Bool) {
         if clearMobile { clearMobileLine() }
         voiceInput.reset()
         discardStagedInput()
@@ -968,11 +1037,14 @@ final class SubtitleCoordinator: ObservableObject {
         inputCounts = (0, 0, 0, 0)
         lastDictatedText = ""
         lastInputDetail = ""
+        comboKindThisSession = nil
+    }
+
+    private func resetPipeline(clearMobile: Bool = true) {
+        resetVoiceInput(clearMobile: clearMobile)
         activeDesktopState = nil
         seqOwner.removeAll()
-        detectorFailed = false
-        detector?.stop()
-        detector = nil
+        stopDetector()
         session += 1
         if !mobileOnline { timelineBase = max(timelineBase + segmenter.time, history.last?.endOffsetSec ?? 0) }
         segmenter = SpeechSegmenter()
@@ -1106,9 +1178,8 @@ final class SubtitleCoordinator: ObservableObject {
         acknowledgeInputIfReady()
     }
 
-    private func finishVoiceInput(pressReturn: Bool) {
+    private func finishVoiceInput() {
         guard isDictating, allowVoiceInput, !finishingInput else { return }
-        requestReturn = pressReturn
         finishingInput = true
         audioDucker.restore()
         // Let Silero finish already-submitted frames before falling back to level-only detection.
@@ -1173,15 +1244,24 @@ final class SubtitleCoordinator: ObservableObject {
         switch comboKindThisSession {
         case .text: return base + "（已附带剪贴板）"
         case .image: return base + "（已附带图片）"
-        case nil: return base
+        case nil: return requestClipboard ? base + "（未附带剪贴板）" : base
         }
     }
 
     private func acknowledgeInputIfReady() {
-        guard finishingInput, detectorDrain == nil, isDictating, allowVoiceInput, !queue.hasFinal, queue.active == nil else { return }
-        finishingInput = false
+        guard finishingInput, !correctingInput, detectorDrain == nil, isDictating, allowVoiceInput,
+              !queue.hasFinal, queue.active == nil else { return }
         if inputOverloaded {
             mobile?.inputStatus("语音处理积压，本次未输入，请重试", outcome: "failed", done: true)
+            discardStagedInput()
+            return
+        }
+        if integrity.translationFallback {
+            let message = "翻译失败，已保留原文，未输入或回车"
+            lastDictatedText = stagedOriginal
+            mobileMessage = message
+            inputResult = message
+            mobile?.inputStatus(message, text: stagedOriginal, outcome: "failed", done: true)
             discardStagedInput()
             return
         }
@@ -1191,15 +1271,37 @@ final class SubtitleCoordinator: ObservableObject {
             discardStagedInput()
             return
         }
+        // Only a complete, ordinary hold-to-talk request can enter the scorer.
+        // Translation, captions and the separate clipboard snapshot bypass it.
+        let model = settings.selectedMTModel.rawValue
+        guard !requestTranslate, stagedOriginal == stagedSpeech, settings.translationBackend == .localHyMT,
+              let bridge = asrBridge, bridge.dictationModel == model,
+              DictationText.canCorrect(stagedSpeech) else {
+            finishStagedInput(nil)
+            return
+        }
+        correctingInput = true
+        bridge.correctDictation(stagedSpeech, model: model) { [weak self] candidate in
+            guard let self, self.correctingInput, self.finishingInput, self.mobileOnline,
+                  self.isDictating, self.allowVoiceInput else { return }
+            self.correctingInput = false
+            self.finishStagedInput(self.settings.selectedMTModel.rawValue == model ? candidate : nil)
+        }
+    }
+
+    private func finishStagedInput(_ candidate: String?) {
+        finishingInput = false
         let punctuation = settings.dictationPunctuation
-        let original = DictationText.prepare(stagedOriginal, numbers: settings.formatDictationNumbers,
-                                            fillers: settings.cleanDictationFillers)
-        let display = stagedOriginal == stagedSpeech ? original :
-            DictationText.prepare(stagedSpeech, numbers: settings.formatDictationNumbers,
-                                  fillers: settings.cleanDictationFillers)
+        let plain = !requestTranslate && stagedOriginal == stagedSpeech
+        let speech = plain ? DictationText.validated(candidate, for: stagedSpeech) : stagedSpeech
+        var display = DictationText.prepare(speech, numbers: settings.formatDictationNumbers,
+                                            fillers: settings.cleanDictationFillers, plain: plain)
+        if plain { display = DictationText.technicalSpacing(display) }
         stagedSpeech = punctuation.format(display)
         if var line = mobileLine {
-            line.originalText = punctuation.format(original)
+            line.originalText = plain ? stagedSpeech : punctuation.format(
+                DictationText.prepare(stagedOriginal, numbers: settings.formatDictationNumbers,
+                                      fillers: settings.cleanDictationFillers))
             line.translatedText = stagedSpeech
             line.isFinal = true
             mobileLine = line
@@ -1212,7 +1314,7 @@ final class SubtitleCoordinator: ObservableObject {
         if !stagedSpeech.isEmpty {
             commitStagedInput(stagedSpeech, id: stagedID)
         }
-        if requestReturn && inputCounts.inserted == 1 {
+        if requestReturn && inputCounts.inserted == 1 && (!requestClipboard || comboKindThisSession != nil) {
             let text = returnText
             let image = comboKindThisSession == .image
             returnTask = Task { [weak self, voiceInput] in
@@ -1226,8 +1328,8 @@ final class SubtitleCoordinator: ObservableObject {
     }
 
     private func completeDictation(_ suffix: String) {
-        discardStagedInput()
         let summary = dictationSummary() + suffix
+        discardStagedInput()
         inputResult = summary
         mobileMessage = summary
         mobile?.inputStatus(summary, text: lastDictatedText.isEmpty ? nil : lastDictatedText, outcome: dictationSummaryOutcome(), done: true)
@@ -1258,17 +1360,21 @@ final class SubtitleCoordinator: ObservableObject {
         if owner == .phoneDictation {
             guard mobileOnline, allowVoiceInput else { finishRequest(output.seq); return }
             let target = settings.targetLanguage
-            if settings.translateVoiceInput,
-               settings.translationBackend == .localHyMT,
-               let model = currentLoadedMTModelId,
-               !target.matches(detectedLanguage: output.language, text: text) {
+            if requestTranslate && !target.matches(detectedLanguage: output.language, text: text) {
+                guard settings.translationBackend == .localHyMT, let model = currentLoadedMTModelId,
+                      let asrBridge else {
+                    integrity.translationFallback = true
+                    stageDictationResult(output, text: text, translatedText: text, segment: active.segment, mtMs: 0)
+                    finishRequest(output.seq)
+                    return
+                }
                 translating = output
                 let targetName = target.promptName
                 if let cachedMT, cachedMT.id == output.utteranceId, cachedMT.text == text,
                    cachedMT.model == model, cachedMT.context.isEmpty, cachedMT.targetLang == targetName {
                     finishTranslation(output.seq, cachedMT.value, 0)
                 } else {
-                    asrBridge?.translate(seq: output.seq, text: text, context: "", targetLang: targetName, sourceLang: output.language)
+                    asrBridge.translate(seq: output.seq, text: text, context: "", targetLang: targetName, sourceLang: output.language)
                 }
                 return
             }
@@ -1367,7 +1473,7 @@ final class SubtitleCoordinator: ObservableObject {
             pendingClipboard = nil
             switch pending {
             case .text(let quote):
-                let combined = ClipboardRecencyTracker.combine(speech: displayText, clipboard: quote)
+                let combined = ClipboardTracker.combine(speech: displayText, clipboard: quote)
                 let comboApplied = combined != displayText
                 if comboApplied {
                     comboKindThisSession = .text
@@ -1407,8 +1513,21 @@ final class SubtitleCoordinator: ObservableObject {
         mobile?.inputStatus(statusMessage, text: displayText, outcome: dictationOutcome(for: result))
     }
 
-    private func handleUserCopyForSync(_ item: ClipboardRecencyTracker.RecentClipboard) {
-        guard mobileMode, mobile != nil, settings.syncClipboardToPhone else { return }
+    private func handleRemoteKey(_ raw: String) -> String? {
+        guard allowVoiceInput, let key = VoiceInput.RemoteKey(rawValue: raw) else { return "请先在电脑端允许语音输入" }
+        guard !isDictating else { return "语音输入进行中，请稍后重试" }
+        let res = voiceInput.sendRemoteKey(key)
+        appendLog("手机遥控按键: key=\(raw), ok=\(res.ok), reason=\(res.message)")
+        if res.ok { return nil }
+        switch res.message {
+        case "ax_not_trusted": return "请在电脑端开启辅助功能权限"
+        case "secure_field": return "无法操作受保护的输入框"
+        default: return "按键未执行，请检查电脑输入框"
+        }
+    }
+
+    private func handleUserCopyForSync(_ item: ClipboardTracker.Item) {
+        guard mobileMode, mobile != nil else { return }
         switch item {
         case .text(let raw):
             guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -1417,7 +1536,7 @@ final class SubtitleCoordinator: ObservableObject {
             if settings.translateSyncedClipboard,
                settings.translationBackend == .localHyMT,
                currentLoadedMTModelId != nil,
-               !ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: text, target: target),
+               !ClipboardTracker.shouldSkipClipboardTranslation(text: text, target: target),
                let bridge = asrBridge {
                 let seq = nextClipTranslateSeq
                 nextClipTranslateSeq -= 1
@@ -1430,9 +1549,9 @@ final class SubtitleCoordinator: ObservableObject {
         case .image(let snapshot, _):
             Task { @MainActor [weak self] in
                 guard let converted = await Task.detached(priority: .utility, operation: {
-                    ClipboardRecencyTracker.pngData(from: snapshot)
+                    ClipboardTracker.pngData(from: snapshot)
                 }).value else { return }
-                guard let self, self.mobileMode, self.settings.syncClipboardToPhone else { return }
+                guard let self, self.mobileMode else { return }
                 self.mobile?.sendClipboardImage(pngData: converted.data, width: converted.width, height: converted.height)
                 self.appendLog("剪贴板已同步到手机: kind=image, bytes=\(converted.data.count), size=\(converted.width)x\(converted.height)")
             }
@@ -1447,7 +1566,7 @@ final class SubtitleCoordinator: ObservableObject {
            settings.translateSyncedClipboard,
            settings.translationBackend == .localHyMT,
            currentLoadedMTModelId != nil,
-           !ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: text, target: target),
+           !ClipboardTracker.shouldSkipClipboardTranslation(text: text, target: target),
            let bridge = asrBridge {
             let seq = nextClipTranslateSeq
             nextClipTranslateSeq -= 1
@@ -1479,7 +1598,7 @@ final class SubtitleCoordinator: ObservableObject {
             appendLog("已接收手机剪贴板: \(result.rawValue), kind=text, chars=\(finalText.count), translated=\(didTranslate)")
             return
         }
-        guard mobileMode, settings.syncClipboardToPhone else { return }
+        guard mobileMode else { return }
         mobile?.sendClipboardText(text: finalText, original: didTranslate ? original : nil, translated: didTranslate)
         appendLog("剪贴板已同步到手机: kind=text, chars=\(finalText.count), translated=\(didTranslate)")
     }
@@ -1495,8 +1614,9 @@ final class SubtitleCoordinator: ObservableObject {
                         targetName, model, value)
         }
         if owner == .phoneDictation {
-            if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { integrity.translationFallback = true }
             let rawText = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let translated = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if translated.isEmpty || translated == rawText || warning != nil { integrity.translationFallback = true }
             stageDictationResult(output, text: rawText, translatedText: value.isEmpty ? rawText : value, segment: active.segment, mtMs: ms)
             return
         }
@@ -1567,10 +1687,6 @@ final class SubtitleCoordinator: ObservableObject {
 
     private func shortModelName(_ full: String) -> String {
         ASRModelOption(rawValue: full)?.shortName ?? full.components(separatedBy: "/").last ?? full
-    }
-
-    func logMessage(_ line: String) {
-        appendLog(line)
     }
 
     private func appendLog(_ line: String) {

@@ -7,14 +7,14 @@ import CryptoKit
 struct PipelineTests {
     @MainActor static func testMobileTranslationPreferences() {
         let defaults = UserDefaults.standard
-        let keys = ["translateVoiceInput", "translateSyncedClipboard", "dictationPunctuation", "formatDictationNumbers", "cleanDictationFillers"]
+        let keys = ["translateSyncedClipboard", "dictationPunctuation", "formatDictationNumbers", "cleanDictationFillers"]
         let previous = keys.map { defaults.object(forKey: $0) }
         defer {
             for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) }
         }
         for key in keys { defaults.removeObject(forKey: key) }
         let settings = SettingsStore()
-        precondition(!settings.translateVoiceInput && !settings.translateSyncedClipboard)
+        precondition(!settings.translateSyncedClipboard)
         precondition(settings.dictationPunctuation == .concise)
         precondition(settings.formatDictationNumbers && !settings.cleanDictationFillers)
         settings.formatDictationNumbers = false
@@ -22,14 +22,11 @@ struct PipelineTests {
         precondition(!SettingsStore().formatDictationNumbers && SettingsStore().cleanDictationFillers)
         settings.dictationPunctuation = .none
         precondition(SettingsStore().dictationPunctuation == .none)
-        settings.translateVoiceInput = true
-        let voiceOnly = SettingsStore()
-        precondition(voiceOnly.translateVoiceInput && !voiceOnly.translateSyncedClipboard)
-        voiceOnly.translateVoiceInput = false
-        voiceOnly.translateSyncedClipboard = true
-        let clipboardOnly = SettingsStore()
-        precondition(!clipboardOnly.translateVoiceInput && clipboardOnly.translateSyncedClipboard)
-        print("PASS: mobile translation defaults off, independent toggles and saved choices")
+        settings.translateSyncedClipboard = true
+        precondition(SettingsStore().translateSyncedClipboard)
+        precondition(TargetLanguageOption.english.shortBadge == "EN")
+        precondition(TargetLanguageOption.simplifiedChinese.shortBadge == "中文")
+        print("PASS: dictation preferences, clipboard translation default off, target short badges")
     }
 
     static func testHeldSpeech() {
@@ -108,15 +105,89 @@ struct PipelineTests {
         precondition(!empty.accept(2, text:"。") && !empty.complete)
         precondition(!duplicate.accept(1, text:"第一段") && !duplicate.complete)
         precondition(tracker.accept(2, text:"第二段") && tracker.accept(3, text:"第三段") && tracker.complete)
+        var single = DictationIntegrity()
+        single.expect(1)
+        precondition(single.accept(1, text: "hello"))
+        single.translationFallback = true
+        precondition(!single.complete)
         tracker.translationFallback = true
         precondition(!tracker.complete)
         print("PASS: complete ordered dictation, missing/failed segments, Chinese numbers, fillers, punctuation")
+    }
+
+    @MainActor static func testCorrection() async throws {
+        precondition(DictationText.canCorrect("这个借口的返回值"))
+        precondition(!DictationText.canCorrect("Hello, everyone!"))
+        precondition(!DictationText.canCorrect(String(repeating: "长", count: 91)))
+        let raw = "我想用流失识别。"
+        precondition(DictationText.validated("我想用流式识别。", for: raw) == "我想用流式识别。")
+        for candidate in [nil, "", "我想用流式识别", "我想用流式识别！", "我想用流式识字。", "我想用不式识别。"] {
+            precondition(DictationText.validated(candidate, for: raw) == raw)
+        }
+        for raw in ["别发给他", "不要发", "API 返回", "三十元"] {
+            let changed = "改" + raw.dropFirst()
+            precondition(DictationText.validated(changed, for: raw) == raw)
+        }
+        precondition(DictationText.validated("编号00124", for: "编号00123") == "编号00123")
+        precondition(DictationText.validated("请先删除", for: "请勿删除") == "请勿删除")
+        precondition(DictationText.technicalSpacing("帮我把代码推到 Git Hub 上") == "帮我把代码推到 GitHub 上")
+        precondition(DictationText.technicalSpacing("Open AI 的 API") == "OpenAI 的 API")
+        precondition(DictationText.technicalSpacing("项目名 Git Hub 分开写") == "项目名 Git Hub 分开写")
+        let idioms = "时间一点一点地流逝，一点一滴积累，价格十九点九零元。"
+        precondition(DictationText.prepare(idioms, numbers: true, fillers: false, plain: true)
+                     == "时间一点一点地流逝，一点一滴积累，价格19.90元。")
+
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let bridge = ASRBridge(pythonURL: URL(fileURLWithPath: "/usr/bin/python3"),
+                               workerURL: root.appendingPathComponent("Tests/correction_fixture.py"))
+        defer { bridge.stop() }
+        var received = [String?]()
+        for option in MTModelOption.allCases {
+            try bridge.loadMTModel(option.rawValue)
+            precondition(bridge.dictationModel == nil)
+            for _ in 0..<200 {
+                if bridge.loadedMTModel == option.rawValue { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            bridge.prepareDictation()
+            for _ in 0..<200 {
+                if bridge.dictationModel == option.rawValue { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            precondition(bridge.dictationModel == option.rawValue)
+            received.removeAll()
+            bridge.correctDictation("流失识别", model: option.rawValue) { received.append($0) }
+            try await Task.sleep(for: .milliseconds(50))
+            precondition(received == ["流式识别"])
+        }
+        let model = bridge.loadedMTModel!
+        received.removeAll()
+        bridge.correctDictation("快", model: "stale") { received.append($0) }
+        precondition(received == [nil])
+        received.removeAll()
+        let start = ContinuousClock.now
+        var elapsed: Duration?
+        bridge.correctDictation("慢", model: model) {
+            elapsed = start.duration(to: .now)
+            received.append($0)
+        }
+        try await Task.sleep(for: .milliseconds(1230))
+        precondition(received == [nil] && elapsed! >= .seconds(1) && elapsed! < .milliseconds(1100))
+        print("PASS: dictation deadline, late reply ignored", elapsed!)
+        received.removeAll()
+        bridge.correctDictation("取消", model: model) { received.append($0) }
+        bridge.cancelCorrection()
+        bridge.correctDictation("流失识别", model: model) { received.append($0) }
+        try await Task.sleep(for: .milliseconds(120))
+        precondition(received == ["流式识别"])
+        print("PASS: correction guard, model changes, duplicate replies and cancelled input")
     }
 
     @MainActor static func main() async throws {
         testMobileTranslationPreferences()
         testHeldSpeech()
         testDictationEditing()
+        try await testCorrection()
         let scratch = NSPasteboard.withUniqueName()
         defer { scratch.releaseGlobally() }
         var target: String?
@@ -267,76 +338,99 @@ struct PipelineTests {
         defer { comboBoard.releaseGlobally() }
         comboBoard.clearContents()
         precondition(comboBoard.setString("stale-before-launch", forType: .string))
-        var fakeNow = Date(timeIntervalSince1970: 1_000)
-        let tracker = ClipboardRecencyTracker(board: comboBoard, windowSeconds: 15, maxChars: 20, now: { fakeNow })
-        precondition(tracker.recentText() == nil)
+        let tracker = ClipboardTracker(board: comboBoard)
+        var copies = 0
+        tracker.onUserCopy = { _ in copies += 1 }
         comboBoard.clearContents()
         precondition(comboBoard.setString("line1\n\nline2", forType: .string))
-        precondition(tracker.recentText() == "line1\n\nline2")
-        // Internal writes (temp paste + restore) must not refresh recency or drop the user copy.
-        fakeNow = Date(timeIntervalSince1970: 1_010)
+        tracker.pollNow()
+        precondition(copies == 1)
+        _ = tracker.capture(device: "phone", id: "first")
         comboBoard.clearContents()
         precondition(comboBoard.setString("temp-paste", forType: .string))
         tracker.markInternalWrite(comboBoard.changeCount)
-        precondition(tracker.recentText() == "line1\n\nline2")
-        // Expires after window.
-        fakeNow = Date(timeIntervalSince1970: 1_016)
-        precondition(tracker.recentText() == nil)
-        // Concealed (password manager) copy clears recency and is ignored.
-        fakeNow = Date(timeIntervalSince1970: 1_020)
+        tracker.pollNow()
+        precondition(copies == 1)
+        precondition(tracker.take(device: "other", id: "first") == nil)
+        precondition(tracker.take(device: "phone", id: "wrong") == nil)
+        guard case .text(let frozen)? = tracker.take(device: "phone", id: "first") else {
+            preconditionFailure("lost snapshot")
+        }
+        precondition(frozen == "line1\n\nline2" && tracker.take(device: "phone", id: "first") == nil)
+        comboBoard.clearContents()
+        precondition(comboBoard.setString("older clip", forType: .string))
+        _ = tracker.capture(device: "phone", id: "old")
+        guard case .text(let explicitText)? = tracker.currentItem() else {
+            preconditionFailure("Expected currentItem() to return older non-concealed text")
+        }
+        precondition(explicitText == "older clip")
+        let pText = ClipboardTracker.previewPayload(for: .text("第一行\n\n  第二行  " + String(repeating: "字", count: 50)))
+        precondition(pText.kind == "text" && !pText.preview.contains("\n") && pText.preview.hasSuffix("…"))
+        precondition(ClipboardTracker.previewPayload(for: nil).kind == "none")
         let secretItem = NSPasteboardItem()
         secretItem.setString("hunter2", forType: .string)
         secretItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
         comboBoard.clearContents()
         precondition(comboBoard.writeObjects([secretItem]))
-        precondition(tracker.recentText() == nil)
+        precondition(tracker.capture(device: "phone", id: "secret") == nil)
+        precondition(tracker.take(device: "phone", id: "old") == nil)
+        precondition(tracker.currentItem() == nil)
         // Formatting, identical skip, and truncation.
-        let combined = ClipboardRecencyTracker.combine(speech: "看看这段", clipboard: "line1\n\nline2")
+        let combined = ClipboardTracker.combine(speech: "看看这段", clipboard: "line1\n\nline2")
         precondition(combined == "看看这段\n\n> line1\n>\n> line2")
-        precondition(ClipboardRecencyTracker.combine(speech: "hello", clipboard: "hello") == "hello")
-        precondition(ClipboardRecencyTracker.combine(speech: "ask", clipboard: String(repeating: "a", count: 30), maxChars: 10) == "ask\n\n> aaaaaaaaaa…")
+        precondition(ClipboardTracker.combine(speech: "hello", clipboard: "hello") == "hello")
+        precondition(ClipboardTracker.combine(speech: "ask", clipboard: String(repeating: "a", count: 30), maxChars: 10) == "ask\n\n> aaaaaaaaaa…")
         var multiOut = ""
         let multiInput = VoiceInput(board: comboBoard, insert: { s in multiOut = s; return .inserted })
         precondition(multiInput.commit(combined, id: 1, preserveNewlines: true) == .inserted && multiOut == combined)
         precondition(multiInput.commit("a\nb", id: 2, preserveNewlines: false) == .inserted && multiOut == "a b")
-        print("PASS: clipboard+voice combo recency, concealed skip, and multiline commit")
+        print("PASS: clipboard+voice device-bound snapshots, concealed skip, and multiline commit")
 
         // Image clipboard detection, rich-text priority, Finder fileURL image detection, and image->text paste order (no newline).
         let imgBoard = NSPasteboard.withUniqueName()
         defer { imgBoard.releaseGlobally() }
         let fakePng = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02])
-        var imgNow = Date(timeIntervalSince1970: 2_000)
-        let imgTracker = ClipboardRecencyTracker(board: imgBoard, windowSeconds: 15, now: { imgNow })
+        let imgTracker = ClipboardTracker(board: imgBoard)
         // Pure PNG screenshot copy -> detected as .image.
         let pngItem = NSPasteboardItem()
         pngItem.setData(fakePng, forType: .png)
         imgBoard.clearContents()
         precondition(imgBoard.writeObjects([pngItem]))
-        guard case .image(let capturedSnap, let capturedBytes)? = imgTracker.recentItem() else {
+        guard case .image(let capturedSnap, let capturedBytes)? = imgTracker.currentItem() else {
             preconditionFailure("Expected PNG clipboard to be detected as image")
         }
         precondition(capturedBytes == fakePng.count)
         // Rich text carrying both string and TIFF preview -> stays .text.
-        imgNow = Date(timeIntervalSince1970: 2_002)
         let richItem = NSPasteboardItem()
         richItem.setString("rich text", forType: .string)
         richItem.setData(Data([0x49, 0x49, 0x2A, 0x00]), forType: .tiff)
         imgBoard.clearContents()
         precondition(imgBoard.writeObjects([richItem]))
-        guard case .text(let richText)? = imgTracker.recentItem() else {
+        guard case .text(let richText)? = imgTracker.currentItem() else {
             preconditionFailure("Expected rich text with TIFF preview to stay text")
         }
         precondition(richText == "rich text")
         // Finder image fileURL (even with filename string) -> detected as .image.
-        imgNow = Date(timeIntervalSince1970: 2_004)
         let finderItem = NSPasteboardItem()
         finderItem.setString("file:///tmp/screenshot.png", forType: .fileURL)
         finderItem.setString("screenshot.png", forType: .string)
         imgBoard.clearContents()
         precondition(imgBoard.writeObjects([finderItem]))
-        guard case .image? = imgTracker.recentItem() else {
+        guard case .image? = imgTracker.currentItem() else {
             preconditionFailure("Expected Finder image file URL to be detected as image")
         }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+        try png.write(to: file)
+        imgBoard.clearContents()
+        precondition(imgBoard.setString(file.absoluteString, forType: .fileURL))
+        let photo = imgTracker.capture(device: "phone", id: "photo")
+        try FileManager.default.removeItem(at: file)
+        precondition(ClipboardTracker.previewPayload(for: photo).preview == "图片（1×1）")
+        guard case .image(let locked, _)? = imgTracker.take(device: "phone", id: "photo") else {
+            preconditionFailure("missing Finder image")
+        }
+        precondition(locked.items.first?.first?.1 == png)
         // Image paste followed by spoken text with NO newline, then original clipboard restored.
         let comboPasteBoard = NSPasteboard.withUniqueName()
         defer { comboPasteBoard.releaseGlobally() }
@@ -359,11 +453,11 @@ struct PipelineTests {
         try await Task.sleep(for: .milliseconds(120))
         precondition(comboPasteBoard.pasteboardItems?.first?.data(forType: .png) == fakePng)
         // Reverse clipboard sync helpers: translation skip rules, onUserCopy callback, and PNG conversion.
-        precondition(ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: "https://github.com/18230/SubPulse", target: .simplifiedChinese))
-        precondition(ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: "123456", target: .english))
-        precondition(ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: "Hello world", target: .english))
-        precondition(!ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: "Hello world", target: .simplifiedChinese))
-        precondition(!ClipboardRecencyTracker.shouldSkipClipboardTranslation(text: "今天天气真不错", target: .english))
+        precondition(ClipboardTracker.shouldSkipClipboardTranslation(text: "https://github.com/18230/SubPulse", target: .simplifiedChinese))
+        precondition(ClipboardTracker.shouldSkipClipboardTranslation(text: "123456", target: .english))
+        precondition(ClipboardTracker.shouldSkipClipboardTranslation(text: "Hello world", target: .english))
+        precondition(!ClipboardTracker.shouldSkipClipboardTranslation(text: "Hello world", target: .simplifiedChinese))
+        precondition(!ClipboardTracker.shouldSkipClipboardTranslation(text: "今天天气真不错", target: .english))
         var syncCallbackCount = 0
         imgTracker.onUserCopy = { _ in syncCallbackCount += 1 }
         imgBoard.clearContents()
@@ -376,6 +470,13 @@ struct PipelineTests {
         imgTracker.markInternalWrite(imgBoard.changeCount)
         imgTracker.pollNow()
         precondition(syncCallbackCount == 1)
+        let previousChange = imgBoard.changeCount
+        imgBoard.clearContents()
+        precondition(imgBoard.setString("new user copy", forType: .string))
+        imgTracker.markInternalWrite(previousChange)
+        imgTracker.pollNow()
+        imgTracker.pollNow()
+        precondition(syncCallbackCount == 2)
         // insertClipboardText does not interfere with dictation utterance IDs.
         let clipInputBoard = NSPasteboard.withUniqueName()
         defer { clipInputBoard.releaseGlobally() }
@@ -447,13 +548,16 @@ struct PipelineTests {
             let settings = SettingsStore()
             let originalDisplay = settings.mobileDisplay
             let originalAllowInput = settings.allowVoiceInput
-            let coordinator = SubtitleCoordinator(settings: settings, voiceInput: input)
+            let mobileBoard = NSPasteboard.withUniqueName()
+            defer { mobileBoard.releaseGlobally() }
+            mobileBoard.clearContents()
+            precondition(mobileBoard.setString("host clip note", forType: .string))
+            let mobileTracker = ClipboardTracker(board: mobileBoard)
+            let coordinator = SubtitleCoordinator(settings: settings, voiceInput: input, clipboardTracker: mobileTracker)
             let checkRoutes = CommandLine.arguments.contains("--routes")
             if checkRoutes {
                 settings.isOverlayVisible = false
                 settings.duckVolumeWhileDictating = false
-                settings.clipboardVoiceCombo = false
-                settings.syncClipboardToPhone = false
             }
             coordinator.startMobile()
             defer {
@@ -513,17 +617,17 @@ struct PipelineTests {
                     precondition(coordinator.finalLine == nil && coordinator.draftLine == nil)
                     print("PASS: display", route, "and cleanup")
                 }
-                let originalTranslateInput = settings.translateVoiceInput
-                settings.translateVoiceInput = false
-                defer { settings.translateVoiceInput = originalTranslateInput }
                 var returns = 0
                 input.testReturn = {
-                    precondition(target?.lowercased().contains("weather") == true)
+                    precondition(target?.lowercased().contains("weather") == true || target?.contains("天气") == true)
                     returns += 1
                     return true
                 }
-                for scenario in ["blocked", "cancel", "enabled", "return-copy", "return-empty", "return-incomplete", "return-field"] {
-                    target = ["return-field", "return-empty", "return-incomplete"].contains(scenario) ? "" : nil
+                let originalBackend = settings.translationBackend
+                defer { settings.translationBackend = originalBackend }
+                for scenario in ["blocked", "cancel", "enabled", "no-translation", "missing-clip", "released-clip", "clipboard", "clipboard-return", "return-copy", "return-empty", "return-incomplete", "return-field", "translate-clip-return"] {
+                    settings.translationBackend = scenario == "no-translation" ? .transcriptionOnly : originalBackend
+                    target = ["no-translation", "missing-clip", "released-clip", "return-field", "return-empty", "return-incomplete", "clipboard", "clipboard-return", "translate-clip-return"].contains(scenario) ? "" : nil
                     let oldReturns = returns
                     let before = scratch.changeCount
                     coordinator.allowVoiceInput = scenario != "blocked"
@@ -534,15 +638,29 @@ struct PipelineTests {
                     for _ in 0..<800 {
                         try await Task.sleep(for: .milliseconds(30))
                         if !client.isRunning { break }
-                        if let line = coordinator.overlayLine {
+                        if scenario != "translate-clip-return", let line = coordinator.overlayLine {
                             precondition(line.originalText == line.translatedText)
                         }
                         precondition(coordinator.history.isEmpty)
                     }
                     if client.isRunning { client.terminate(); preconditionFailure("voice timeout") }
                     precondition(client.terminationStatus == 0)
-                    precondition(returns - oldReturns == (scenario == "return-field" ? 1 : 0))
-                    if scenario == "return-empty" || scenario == "return-incomplete" { precondition(target == "" && scratch.changeCount == before) }
+                    precondition(returns - oldReturns == (["return-field", "clipboard-return", "translate-clip-return"].contains(scenario) ? 1 : 0))
+                    if scenario == "no-translation" || scenario == "return-empty" || scenario == "return-incomplete" { precondition(target == "" && scratch.changeCount == before) }
+                    if scenario == "clipboard" || scenario == "clipboard-return" {
+                        precondition(target?.lowercased().contains("weather") == true)
+                        precondition(target?.contains("> host clip note") == true)
+                        if scenario == "clipboard-return" {
+                            print("PASS: capsule finish_clipboard_return attaches host clipboard AND presses Return")
+                        } else {
+                            print("PASS: capsule finish_clipboard attaches host clipboard without Return")
+                        }
+                    }
+                    if scenario == "translate-clip-return" {
+                        precondition(target?.contains("天气") == true)
+                        precondition(target?.contains("> host clip note") == true)
+                        print("PASS: composable finish+clip+return+translate translates speech, keeps clipboard verbatim, and presses Return")
+                    }
                     if scenario == "return-field" { precondition(target?.lowercased().contains("weather") == true) }
                     if scenario == "cancel" {
                         try await Task.sleep(for: .milliseconds(300))

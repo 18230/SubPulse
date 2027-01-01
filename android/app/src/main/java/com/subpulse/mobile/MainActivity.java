@@ -33,7 +33,7 @@ import org.json.JSONObject;
 
 public class MainActivity extends Activity {
     static final int INK = 0xff112421, MUTED = 0xff627672, TEAL = 0xff0b6b5a, TEAL_SOFT = 0xffe6f2ee;
-    static final int PAPER = 0xfff3f6f5, CARD = 0xffffffff, DARK = 0xff0f2925, BORDER = 0xffe3ebe8;
+    static final int PAPER = 0xfff3f6f5, CARD = 0xffffffff, DARK = 0xff0f2925, BORDER = 0x120f2925;
     static final int TRACK = 0xffe5ecea, DANGER = 0xffd14343;
     static final int AUDIO = 14, PROJECT = 15;
 
@@ -43,6 +43,8 @@ public class MainActivity extends Activity {
     LinearLayout content, options, inputStatusCard, inputZone, systemActions, connCard, clipboardZone, clipboardList;
     VoicePulseView pulseView;
     HoldToTalkButton holdButton;
+    AttachClipCapsule attachClipPill, translatePill;
+    LinearLayout lockedControls, remoteKeysRow, capsuleRow;
     TextView footnote, inputGuide, inputStatusTitle, inputStatusDetail, clipboardMeta;
     CaptureMode mode;
     final Button[] modes = new Button[CaptureMode.values().length];
@@ -66,10 +68,21 @@ public class MainActivity extends Activity {
     private boolean autoConnectAttempted;
     private volatile WebSocket heartbeatSocket;
     private volatile OkHttpClient heartbeatClient;
-    private boolean isHolding;
-    private HoldAction holdAction = HoldAction.INPUT;
-    private long holdStartMs;
-    private float touchStartX, touchStartY;
+    private final HoldGesture gesture = new HoldGesture();
+    private boolean handsFreeLocked;
+    private long lockedStartMs;
+    private boolean attachClipboardArmed;
+    private boolean translateArmed;
+    private boolean lastReadyForTargetFetch;
+    private String pendingLabelPair;
+    private int labelRequest;
+    private boolean clipPreviewLoading;
+    private String clipPreviewKind = "";
+    private String clipPreviewText = "";
+    private int clipPreviewGen;
+    private String snapshot = "";
+    private String snapshotPair = "";
+    private int selectionRevision;
     private String checkStatus = "";
     private GradientDrawable statusDotBg;
     private int lastDotColor = -1;
@@ -114,7 +127,7 @@ public class MainActivity extends Activity {
                 statusDotBg.setColor(dotColor);
             }
 
-            for (Button b : modes) b.setEnabled(!running && !checking && !isHolding);
+            for (Button b : modes) b.setEnabled(!running && !checking && !gesture.active());
 
             boolean input = mode == CaptureMode.INPUT;
             boolean clip = mode == CaptureMode.CLIPBOARD;
@@ -123,19 +136,53 @@ public class MainActivity extends Activity {
             demo.setEnabled(CaptionService.connected && !input && !clip);
 
             if (input) {
+                boolean nowReady = "ready".equals(CaptionService.connState);
+                if (nowReady && !lastReadyForTargetFetch) {
+                    lastReadyForTargetFetch = true;
+                    requestPreview(false);
+                } else if (!nowReady) {
+                    lastReadyForTargetFetch = false;
+                }
+                updateTranslatePill();
+                if (handsFreeLocked && !running) {
+                    handsFreeLocked = false;
+                }
                 updateInputCard(running);
                 boolean canHold = !CaptionService.finishing;
-                holdButton.setVisualState(isHolding, holdAction, CaptionService.finishing, canHold);
+                boolean lockedUi = handsFreeLocked && running;
+                holdButton.setVisibility(lockedUi ? View.GONE : View.VISIBLE);
+                if (lockedControls != null) lockedControls.setVisibility(lockedUi ? View.VISIBLE : View.GONE);
+                holdButton.setClipboardArmed(attachClipboardArmed);
+                holdButton.setTranslateArmed(translateArmed);
+                holdButton.setVisualState(gesture.active(), gesture.action(), CaptionService.finishing, canHold);
+                if (capsuleRow != null) {
+                    boolean showCapsules = !gesture.active();
+                    capsuleRow.setVisibility(showCapsules ? View.VISIBLE : View.INVISIBLE);
+                    attachClipPill.setEnabled(showCapsules && !CaptionService.finishing);
+                    translatePill.setEnabled(showCapsules && !CaptionService.finishing);
+                    capsuleRow.setAlpha(CaptionService.finishing ? 0.55f : 1f);
+                }
+                if (remoteKeysRow != null) {
+                    boolean enableKeys = !gesture.active() && !lockedUi && !CaptionService.finishing;
+                    remoteKeysRow.setAlpha(enableKeys ? 1f : 0.35f);
+                    for (int i = 0; i < remoteKeysRow.getChildCount(); i++) {
+                        View group = remoteKeysRow.getChildAt(i);
+                        group.setEnabled(enableKeys);
+                    }
+                }
                 String hint;
                 int hintColor;
-                if (isHolding) {
+                if (gesture.active()) {
                     hint = " ";
                     hintColor = MUTED;
+                } else if (lockedUi) {
+                    hint = "免按住录音中 · 说完点「完成」发送";
+                    hintColor = TEAL;
                 } else if (CaptionService.finishing) {
                     hint = " ";
                     hintColor = 0xff2b6cb0;
                 } else {
-                    hint = "按住说话 · 左滑取消 · 右滑回车";
+                    hint = "按住说话 · 左滑取消 · 右滑回车 · 上滑锁定";
                     hintColor = MUTED;
                 }
                 if (!hint.contentEquals(holdHint.getText())) holdHint.setText(hint);
@@ -155,39 +202,197 @@ public class MainActivity extends Activity {
                 pulseView.setState("idle");
                 holdButton.setVisualState(false, HoldAction.INPUT, false, false);
             }
-            ui.postDelayed(this, (running || isHolding) && input ? 90 : 450);
+            ui.postDelayed(this, (running || gesture.active() || handsFreeLocked) && input ? 90 : 450);
         }
     };
 
+    private String armedClipboardPreview() {
+        if (clipPreviewLoading) return "正在读取电脑剪贴板…";
+        switch (clipPreviewKind) {
+            case "text": return "将附带：「" + clipPreviewText + "」";
+            case "image": return "将附带：" + clipPreviewText;
+            case "none": return "电脑剪贴板当前为空或为敏感内容";
+            case "error": return "暂时无法读取电脑剪贴板";
+            default: return "本次附带所选剪贴板（发完自动复位）";
+        }
+    }
+
+    private void updateAttachClipPill() {
+        if (attachClipPill == null) return;
+        attachClipPill.setArmed(attachClipboardArmed, true);
+    }
+
+    private String targetLangBadge() {
+        String lbl = CaptionService.targetLabel;
+        return lbl == null ? "" : lbl.trim();
+    }
+
+    private String translateModeSummary() {
+        String badge = targetLangBadge();
+        return badge.isEmpty() ? "跟随电脑目标语言" : "跟随电脑目标语言（" + badge + "）";
+    }
+
+    private void updateTranslatePill() {
+        if (translatePill == null) return;
+        String badge = targetLangBadge();
+        String desc = badge.isEmpty() ? "单次翻译（跟随电脑目标语言）" : "单次翻译为" + badge + "（跟随电脑设置）";
+        translatePill.setDescription(desc);
+        translatePill.setArmed(translateArmed, false);
+    }
+
+    private void clearTranslateOnce() {
+        translateArmed = false;
+        if (translatePill != null) translatePill.setArmed(false, true);
+        if (holdButton != null) holdButton.setTranslateArmed(false);
+    }
+
+    private void toggleTranslateOnce() {
+        if (CaptionService.finishing) return;
+        selectionRevision++;
+        translateArmed = !translateArmed;
+        if (translatePill != null) translatePill.setArmed(translateArmed, true);
+        if (holdButton != null) holdButton.setTranslateArmed(translateArmed);
+        Haptics.toggleClip(this, translatePill, translateArmed);
+        if (translateArmed && "ready".equals(CaptionService.connState)) {
+            requestPreview(false);
+        }
+        updateInputCard(CaptionService.running);
+    }
+
+    private String armedSummaryLine() {
+        String modeSummary = translateModeSummary();
+        if (translateArmed && attachClipboardArmed) {
+            return modeSummary + " · " + armedClipboardPreview();
+        }
+        if (attachClipboardArmed) return armedClipboardPreview();
+        if (translateArmed) return modeSummary + " · 发完自动复位";
+        return "";
+    }
+
+    private void clearAttachClipboard(boolean release) {
+        if (release) MacControl.release(snapshotPair, snapshot);
+        snapshot = snapshotPair = "";
+        attachClipboardArmed = false;
+        clipPreviewLoading = false;
+        clipPreviewKind = "";
+        clipPreviewText = "";
+        clipPreviewGen++;
+        updateAttachClipPill();
+        if (holdButton != null) holdButton.setClipboardArmed(false);
+    }
+
+    private void toggleAttachClipboard() {
+        if (CaptionService.finishing) return;
+        selectionRevision++;
+        if (attachClipboardArmed) {
+            clearAttachClipboard(true);
+            Haptics.toggleClip(this, attachClipPill, false);
+        } else {
+            attachClipboardArmed = true;
+            clipPreviewLoading = true;
+            clipPreviewKind = "";
+            clipPreviewText = "";
+            updateAttachClipPill();
+            if (holdButton != null) holdButton.setClipboardArmed(true);
+            Haptics.toggleClip(this, attachClipPill, true);
+            requestPreview(true);
+        }
+        updateInputCard(CaptionService.running);
+    }
+
+    private void requestPreview(boolean capture) {
+        String pair = prefs.getString("pair", "");
+        // A clipboard preview also returns the language. Never coalesce explicit captures.
+        if (!capture && pair.equals(pendingLabelPair)) return;
+        pendingLabelPair = pair;
+        int labelGen = ++labelRequest;
+        int gen = capture ? ++clipPreviewGen : clipPreviewGen;
+        MacControl.request(pair, "{\"op\":\"current\",\"capture\":" + capture + "}", reply -> {
+            if (labelGen == labelRequest) pendingLabelPair = null;
+            String id = reply == null ? "" : reply.optString("snapshot", "");
+            if (isFinishing() || isDestroyed() || !pair.equals(prefs.getString("pair", ""))
+                    || (capture && (gen != clipPreviewGen || !attachClipboardArmed))) {
+                MacControl.release(pair, id);
+                return;
+            }
+            String label = reply == null ? "" : reply.optString("targetLabel", "");
+            if (labelGen == labelRequest && !label.isEmpty()) CaptionService.targetLabel = label;
+            updateTranslatePill();
+            if (capture) {
+                clipPreviewLoading = false;
+                snapshotPair = pair;
+                snapshot = id.matches("[a-f0-9]{32}") ? id : "";
+                clipPreviewKind = reply == null ? "error" : reply.optString("kind", "error");
+                if (snapshot.isEmpty() && !"none".equals(clipPreviewKind)) clipPreviewKind = "error";
+                clipPreviewText = reply == null ? "" : reply.optString("preview", "");
+            }
+            updateInputCard(CaptionService.running);
+        });
+    }
+
     private void updateInputCard(boolean running) {
         String phase;
-        if (isHolding && holdAction == HoldAction.CANCEL) phase = "cancel";
-        else if (isHolding && holdAction == HoldAction.RETURN) phase = "return";
+        if (gesture.active() && gesture.action() == HoldAction.CANCEL) phase = "cancel";
+        else if (gesture.active() && gesture.action() == HoldAction.RETURN) phase = "return";
         else if (running) phase = CaptionService.inputPhase;
         else if ("done".equals(CaptionService.inputPhase)) phase = "done";
         else phase = "idle";
         pulseView.setState(phase);
 
+        String lockClock = "";
+        if (handsFreeLocked && running) {
+            long sec = Math.max(0, (SystemClock.elapsedRealtime() - lockedStartMs) / 1000L);
+            lockClock = String.format(java.util.Locale.US, " %02d:%02d", sec / 60, sec % 60);
+        }
+
+        String armedTag = "";
+        if (attachClipboardArmed && translateArmed) armedTag = "（译+剪贴板）";
+        else if (attachClipboardArmed) armedTag = "（已挂剪贴板）";
+        else if (translateArmed) armedTag = "（已挂翻译）";
+
         String title;
         String fb = CaptionService.inputFeedback;
         switch (phase) {
             case "cancel": title = "松开取消输入"; break;
-            case "return": title = "输入后按一次回车"; break;
+            case "return":
+                if (translateArmed && attachClipboardArmed) title = "翻译+剪贴板并回车";
+                else if (translateArmed) title = "翻译并回车";
+                else if (attachClipboardArmed) title = "附带剪贴板并回车";
+                else title = "输入后按一次回车";
+                break;
             case "connecting": title = "正在连接电脑…"; break;
-            case "listening": title = "正在聆听，请说话"; break;
-            case "speaking": title = "正在本地录音…"; break;
+            case "listening":
+                title = (handsFreeLocked ? "免按住聆听中" + lockClock : "正在聆听，请说话") + armedTag;
+                break;
+            case "speaking":
+                title = (handsFreeLocked ? "免按住录音中" + lockClock : "正在本地录音…") + armedTag;
+                break;
             case "processing": title = "正在识别并输入…"; break;
             case "done": title = (fb != null && !fb.isEmpty()) ? fb : "输入完成"; break;
-            default: title = "准备就绪"; break;
+            default:
+                if (gesture.active() && gesture.action() == HoldAction.LOCK) title = "松开锁定免按住";
+                else if (attachClipboardArmed && translateArmed) title = "已开启翻译 + 剪贴板";
+                else if (attachClipboardArmed) title = "已预挂剪贴板";
+                else if (translateArmed) title = "已开启单次翻译";
+                else title = "准备就绪";
+                break;
+        }
+        if (gesture.active() && gesture.action() == HoldAction.LOCK) {
+            title = "松开锁定免按住";
         }
         if (!title.contentEquals(inputStatusTitle.getText())) inputStatusTitle.setText(title);
 
         String echoed = CaptionService.inputText;
+        boolean anyArmed = attachClipboardArmed || translateArmed;
         String detail;
-        if (isHolding && holdAction == HoldAction.CANCEL) {
-            detail = "丢弃这次语音，滑回中间可继续输入";
-        } else if (isHolding && holdAction == HoldAction.RETURN) {
-            detail = "回车可能发送消息，滑回中间可只输入文字";
+        if (gesture.active() && gesture.action() == HoldAction.CANCEL) {
+            detail = anyArmed ? "取消本次语音并重置上方开关" : "丢弃这次语音，滑回中间可继续输入";
+        } else if (gesture.active() && gesture.action() == HoldAction.LOCK) {
+            detail = "松手后继续录音，方便口述长内容";
+        } else if (gesture.active() && gesture.action() == HoldAction.RETURN) {
+            detail = anyArmed ? armedSummaryLine() + " · 回车可能发送消息" : "回车可能发送消息，滑回中间可只输入文字";
+        } else if (anyArmed && !"processing".equals(phase)) {
+            detail = armedSummaryLine();
         } else if (echoed != null && !echoed.isEmpty() && !running) {
             detail = "「" + echoed + "」";
         } else if (echoed != null && !echoed.isEmpty() && running) {
@@ -319,7 +524,12 @@ public class MainActivity extends Activity {
         header.addView(brand, new LinearLayout.LayoutParams(0, -2, 1f));
 
         TextView badge = new TextView(this);
-        badge.setText("v0.9");
+        String verLabel = "v0.9.14";
+        try {
+            String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (vn != null && !vn.isEmpty()) verLabel = "v" + vn;
+        } catch (Exception ignored) {}
+        badge.setText(verLabel);
         badge.setTextSize(11.5f * pageScale);
         badge.setTextColor(MUTED);
         badge.setBackground(rounded(0xffe6ecea, 10));
@@ -339,7 +549,7 @@ public class MainActivity extends Activity {
             b.setEllipsize(TextUtils.TruncateAt.END);
             styleFlatButton(b);
             b.setOnClickListener(v -> {
-                if (!CaptionService.running && !isHolding) {
+                if (!CaptionService.running && !gesture.active()) {
                     prefs.edit().putString("mode", m.name()).apply();
                     selectMode(m);
                     updateNow();
@@ -355,7 +565,7 @@ public class MainActivity extends Activity {
         connCard.setBackground(rounded(DARK, 22));
         connCard.setPadding(dp(20), gap(16), dp(20), gap(16));
         connCard.setOnClickListener(v -> {
-            if (!CaptionService.running && !checking && !isHolding) {
+            if (!CaptionService.running && !checking && !gesture.active()) {
                 discoverMac(false);
             }
         });
@@ -412,7 +622,7 @@ public class MainActivity extends Activity {
         demo = button(systemActions, "播放英文测试音频", false, v -> playDemo());
 
         options = box(content, 12);
-        options.setBackground(roundedStroke(CARD, 20, BORDER, 1f));
+        options.setBackground(roundedStroke(CARD, 20, BORDER, 0.5f));
         options.setPadding(dp(18), gap(12), dp(18), gap(14));
         TextView optTitle = label(options, "手机悬浮字幕", 15.5f, INK, true);
         optTitle.setPadding(0, 0, 0, gap(6));
@@ -438,7 +648,7 @@ public class MainActivity extends Activity {
         inputStatusCard = new LinearLayout(this);
         inputStatusCard.setOrientation(LinearLayout.VERTICAL);
         inputStatusCard.setGravity(Gravity.CENTER_HORIZONTAL);
-        inputStatusCard.setBackground(roundedStroke(CARD, 22, BORDER, 1f));
+        inputStatusCard.setBackground(roundedStroke(CARD, 22, BORDER, 0.5f));
         inputStatusCard.setPadding(dp(20), gap(18), dp(20), gap(18));
         inputZone.addView(inputStatusCard, new LinearLayout.LayoutParams(-1, -2));
 
@@ -466,25 +676,56 @@ public class MainActivity extends Activity {
         inputStatusCard.addView(inputStatusDetail, new LinearLayout.LayoutParams(-1, -2));
 
         View topSpacer = new View(this);
-        inputZone.addView(topSpacer, new LinearLayout.LayoutParams(-1, 0, 0.55f));
+        inputZone.addView(topSpacer, new LinearLayout.LayoutParams(-1, 0, 0.22f));
 
-        int btnSize = dp(176);
+        capsuleRow = new LinearLayout(this);
+        capsuleRow.setOrientation(LinearLayout.HORIZONTAL);
+        capsuleRow.setGravity(Gravity.CENTER);
+
+        attachClipPill = new AttachClipCapsule(this, pageScale, "clipboard", "剪贴板", "附带剪贴板");
+        attachClipPill.setOnClickListener(v -> toggleAttachClipboard());
+        updateAttachClipPill();
+        LinearLayout.LayoutParams clipLp = new LinearLayout.LayoutParams(-2, dp(38));
+        clipLp.setMarginEnd(dp(12));
+        capsuleRow.addView(attachClipPill, clipLp);
+
+        translatePill = new AttachClipCapsule(this, pageScale, "translate", "翻译", "单次翻译");
+        translatePill.setOnClickListener(v -> toggleTranslateOnce());
+        updateTranslatePill();
+        capsuleRow.addView(translatePill, new LinearLayout.LayoutParams(-2, dp(38)));
+
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-2, -2);
+        rowLp.bottomMargin = gap(4);
+        inputZone.addView(capsuleRow, rowLp);
+
+        int btnSize = dp(264);
         holdButton = new HoldToTalkButton(this);
         LinearLayout.LayoutParams holdLp = new LinearLayout.LayoutParams(-1, btnSize);
-        holdLp.topMargin = gap(10);
+        holdLp.topMargin = 0;
         inputZone.addView(holdButton, holdLp);
         setupHoldGesture();
 
+        lockedControls = buildLockedControls();
+        lockedControls.setVisibility(View.GONE);
+        LinearLayout.LayoutParams lockLp = new LinearLayout.LayoutParams(-1, btnSize);
+        lockLp.topMargin = 0;
+        inputZone.addView(lockedControls, lockLp);
+
         holdHint = new TextView(this);
-        holdHint.setText("按住说话 · 左滑取消 · 右滑回车");
-        holdHint.setTextSize(Math.max(12f, 14f * pageScale));
+        holdHint.setText("按住说话 · 左滑取消 · 右滑回车 · 上滑锁定");
+        holdHint.setTextSize(Math.max(11.5f, 13.5f * pageScale));
         holdHint.setTextColor(MUTED);
         holdHint.setGravity(Gravity.CENTER);
-        holdHint.setPadding(0, gap(6), 0, gap(8));
+        holdHint.setPadding(0, gap(4), 0, gap(6));
         inputZone.addView(holdHint, new LinearLayout.LayoutParams(-1, -2));
 
+        remoteKeysRow = buildRemoteKeysRow();
+        LinearLayout.LayoutParams rkLp = new LinearLayout.LayoutParams(-2, -2);
+        rkLp.topMargin = gap(8);
+        inputZone.addView(remoteKeysRow, rkLp);
+
         View bottomSpacer = new View(this);
-        inputZone.addView(bottomSpacer, new LinearLayout.LayoutParams(-1, 0, 0.45f));
+        inputZone.addView(bottomSpacer, new LinearLayout.LayoutParams(-1, 0, 0.35f));
 
         inputGuide = label(content, "光标在输入框内直接输入 · 不在输入框内自动复制剪贴板", 11.5f, 0xff829490, false);
         inputGuide.setGravity(Gravity.CENTER);
@@ -530,9 +771,194 @@ public class MainActivity extends Activity {
         setContentView(page);
     }
 
-    private HoldAction gestureAt(MotionEvent event) {
-        return HoldAction.at(event.getRawX() - touchStartX, touchStartY - event.getRawY(),
-            holdButton.getHeight(), holdAction);
+    private LinearLayout buildLockedControls() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+        row.setPadding(0, 0, 0, gap(56));
+
+        LinearLayout cancelCol = circleActionCol("cancel", "取消", 58, Color.WHITE, BORDER, 0xff556764, v -> finishLocked(true, false));
+        LinearLayout sendCol = circleActionCol("check", "完成输入", 82, TEAL, 0, Color.WHITE, v -> finishLocked(false, false));
+        LinearLayout retCol = circleActionCol("return", "并回车", 58, TEAL_SOFT, 0, TEAL, v -> finishLocked(false, true));
+
+        LinearLayout.LayoutParams sideLp = new LinearLayout.LayoutParams(-2, -2);
+        sideLp.setMarginEnd(dp(24));
+        row.addView(cancelCol, sideLp);
+
+        LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(-2, -2);
+        midLp.setMarginEnd(dp(24));
+        row.addView(sendCol, midLp);
+
+        row.addView(retCol, new LinearLayout.LayoutParams(-2, -2));
+        return row;
+    }
+
+    private LinearLayout buildRemoteKeysRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+
+        LinearLayout undoCol = circleActionCol("undo", "撤回", 44, Color.WHITE, BORDER, 0xff526561, v -> sendRemoteKey("undo", v));
+        LinearLayout delCol = circleActionCol("backspace", "退格", 44, Color.WHITE, BORDER, 0xff526561, v -> sendRemoteKey("backspace", v));
+        LinearLayout retCol = circleActionCol("return", "回车", 44, Color.WHITE, BORDER, 0xff526561, v -> sendRemoteKey("return", v));
+
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(-2, -2);
+        lp1.setMarginEnd(dp(30));
+        row.addView(undoCol, lp1);
+
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(-2, -2);
+        lp2.setMarginEnd(dp(30));
+        row.addView(delCol, lp2);
+
+        row.addView(retCol, new LinearLayout.LayoutParams(-2, -2));
+        return row;
+    }
+
+    private LinearLayout circleActionCol(String iconKind, String caption, int sizeDp,
+                                         int fillColor, int strokeColor, int fgColor, View.OnClickListener onClick) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setClickable(true);
+        col.setFocusable(true);
+        col.setOnClickListener(onClick);
+
+        View circle = new View(this) {
+            private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final RectF arc = new RectF();
+            private final Path path = new Path();
+            @Override protected void onDraw(Canvas canvas) {
+                float cx = getWidth() * 0.5f, cy = getHeight() * 0.5f;
+                float r = Math.min(cx, cy) - (strokeColor == 0 ? 0f : dp(0.5f));
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(fillColor);
+                canvas.drawCircle(cx, cy, r, p);
+                if (strokeColor != 0) {
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(Math.max(1f, getResources().getDisplayMetrics().density * 0.55f));
+                    p.setColor(strokeColor);
+                    canvas.drawCircle(cx, cy, r, p);
+                }
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeCap(Paint.Cap.ROUND);
+                p.setStrokeJoin(Paint.Join.ROUND);
+                p.setColor(fgColor);
+                float d = getResources().getDisplayMetrics().density;
+                p.setStrokeWidth(Math.max(d * 1.8f, r * (sizeDp >= 70 ? 0.088f : 0.095f)));
+                float k = r * 0.36f;
+                if ("cancel".equals(iconKind)) {
+                    canvas.drawLine(cx - k, cy - k, cx + k, cy + k, p);
+                    canvas.drawLine(cx + k, cy - k, cx - k, cy + k, p);
+                } else if ("check".equals(iconKind)) {
+                    canvas.drawLine(cx - k * 1.05f, cy + k * 0.05f, cx - k * 0.22f, cy + k * 0.85f, p);
+                    canvas.drawLine(cx - k * 0.22f, cy + k * 0.85f, cx + k * 1.15f, cy - k * 0.75f, p);
+                } else if ("return".equals(iconKind)) {
+                    float rk = k * 1.12f;
+                    canvas.drawLine(cx + rk * 0.82f, cy - rk * 0.62f, cx + rk * 0.82f, cy + rk * 0.24f, p);
+                    canvas.drawLine(cx + rk * 0.82f, cy + rk * 0.24f, cx - rk * 0.82f, cy + rk * 0.24f, p);
+                    canvas.drawLine(cx - rk * 0.82f, cy + rk * 0.24f, cx - rk * 0.26f, cy - rk * 0.30f, p);
+                    canvas.drawLine(cx - rk * 0.82f, cy + rk * 0.24f, cx - rk * 0.26f, cy + rk * 0.78f, p);
+                } else if ("undo".equals(iconKind)) {
+                    float uk = k * 1.15f;
+                    arc.set(cx - uk * 0.75f, cy - uk * 0.35f, cx + uk * 0.82f, cy + uk * 1.05f);
+                    canvas.drawArc(arc, 180f, 185f, false, p);
+                    canvas.drawLine(cx - uk * 0.75f, cy + uk * 0.35f, cx - uk * 0.75f, cy - uk * 0.30f, p);
+                    canvas.drawLine(cx - uk * 0.75f, cy + uk * 0.35f, cx - uk * 0.12f, cy + uk * 0.35f, p);
+                } else if ("backspace".equals(iconKind)) {
+                    float bk = k * 1.25f;
+                    path.reset();
+                    path.moveTo(cx - bk * 1.02f, cy);
+                    path.lineTo(cx - bk * 0.42f, cy - bk * 0.64f);
+                    path.lineTo(cx + bk * 0.92f, cy - bk * 0.64f);
+                    path.lineTo(cx + bk * 0.92f, cy + bk * 0.64f);
+                    path.lineTo(cx - bk * 0.42f, cy + bk * 0.64f);
+                    path.close();
+                    canvas.drawPath(path, p);
+                    float xk = bk * 0.28f;
+                    float xcx = cx + bk * 0.24f;
+                    canvas.drawLine(xcx - xk, cy - xk, xcx + xk, cy + xk, p);
+                    canvas.drawLine(xcx + xk, cy - xk, xcx - xk, cy + xk, p);
+                }
+            }
+        };
+        circle.setContentDescription(caption);
+        col.addView(circle, new LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)));
+
+        TextView label = new TextView(this);
+        label.setText(caption);
+        label.setTextSize(Math.max(10.5f, 11.5f * pageScale));
+        label.setTextColor(sizeDp >= 70 ? TEAL : MUTED);
+        label.setTypeface(sizeDp >= 70 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        label.setPadding(0, dp(sizeDp >= 70 ? 8 : 10), 0, 0);
+        col.addView(label, new LinearLayout.LayoutParams(-2, -2));
+        return col;
+    }
+
+    private void cancelSelection() {
+        selectionRevision++;
+        if (attachClipboardArmed) clearAttachClipboard(true);
+        if (translateArmed) clearTranslateOnce();
+    }
+
+    private void sendDictation(boolean pressReturn, View view) {
+        boolean clip = attachClipboardArmed, translate = translateArmed;
+        String id = snapshot, pair = snapshotPair, kind = clipPreviewKind, preview = clipPreviewText;
+        int revision = ++selectionRevision;
+        if (clip) clearAttachClipboard(false);
+        if (translate) clearTranslateOnce();
+        Haptics.releaseSend(this, view);
+        Intent intent = new Intent(this, CaptionService.class).setAction("stop")
+            .putExtra("pressReturn", pressReturn).putExtra("attachClipboard", clip)
+            .putExtra("snapshot", id).putExtra("translateOnce", translate);
+        if (clip || translate) {
+            intent.putExtra("retry", new ResultReceiver(ui) {
+                @Override protected void onReceiveResult(int code, Bundle data) {
+                    if (revision != selectionRevision || isFinishing() || isDestroyed()) return;
+                    translateArmed = translate;
+                    if (clip && (pair.isEmpty() || pair.equals(prefs.getString("pair", "")))) {
+                        attachClipboardArmed = true;
+                        snapshot = id;
+                        snapshotPair = pair;
+                        clipPreviewKind = id.isEmpty() ? "error" : kind;
+                        clipPreviewText = preview;
+                        updateAttachClipPill();
+                    }
+                    updateTranslatePill();
+                    updateInputCard(CaptionService.running);
+                }
+            });
+        }
+        startService(intent);
+    }
+
+    private void finishLocked(boolean cancel, boolean pressReturn) {
+        handsFreeLocked = false;
+        if (cancel) {
+            cancelSelection();
+            Haptics.releaseCancel(this, lockedControls);
+            startService(new Intent(this, CaptionService.class).setAction("cancel"));
+        } else {
+            sendDictation(pressReturn, lockedControls);
+        }
+        ui.removeCallbacks(update);
+        ui.post(update);
+    }
+
+    private void sendRemoteKey(String key, View view) {
+        if (gesture.active() || handsFreeLocked || CaptionService.finishing) return;
+        String raw = prefs.getString("pair", "");
+        if (raw.isEmpty() || !"ready".equals(CaptionService.connState)) {
+            toast("未连接电脑");
+            return;
+        }
+        MacControl.request(raw, "{\"op\":\"key\",\"key\":\"" + key + "\"}", reply -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (reply != null && "key_ok".equals(reply.optString("type")) && key.equals(reply.optString("key"))) {
+                Haptics.tapKey(this, view);
+            } else {
+                toast(reply == null ? "电脑未确认按键，请检查连接" : reply.optString("message", "按键未执行"));
+            }
+        });
     }
 
     private void setupHoldGesture() {
@@ -546,13 +972,8 @@ public class MainActivity extends Activity {
                         requestInputPermissions();
                         return true;
                     }
-                    v.getParent().requestDisallowInterceptTouchEvent(true);
-                    isHolding = true;
-                    holdAction = HoldAction.INPUT;
-                    holdStartMs = SystemClock.elapsedRealtime();
-                    touchStartX = event.getRawX();
-                    touchStartY = event.getRawY();
-                    holdButton.setDragOffset(0f);
+                    selectionRevision++;
+                    gesture.begin(holdButton, event);
                     Haptics.pressStart(this, v);
                     CaptionService.inputFeedback = "";
                     CaptionService.inputText = "";
@@ -563,12 +984,9 @@ public class MainActivity extends Activity {
                     return true;
                 }
                 case MotionEvent.ACTION_MOVE: {
-                    if (!isHolding) return true;
-                    holdButton.setDragOffset(event.getRawX() - touchStartX);
-                    HoldAction next = gestureAt(event);
-                    if (next != holdAction) {
-                        holdAction = next;
-                        Haptics.slide(this, v, next);
+                    if (!gesture.active()) return true;
+                    if (gesture.move(holdButton, event)) {
+                        Haptics.slide(this, v, gesture.action());
                         ui.removeCallbacks(update);
                         ui.post(update);
                     }
@@ -577,22 +995,21 @@ public class MainActivity extends Activity {
                 case MotionEvent.ACTION_POINTER_DOWN:
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL: {
-                    if (!isHolding) return true;
-                    v.getParent().requestDisallowInterceptTouchEvent(false);
+                    if (!gesture.active()) return true;
                     boolean interrupted = event.getActionMasked() != MotionEvent.ACTION_UP;
-                    long heldMs = SystemClock.elapsedRealtime() - holdStartMs;
-                    HoldAction action = HoldAction.release(interrupted, heldMs, gestureAt(event));
-                    isHolding = false;
-                    holdAction = HoldAction.INPUT;
-                    holdButton.setDragOffset(0f);
-                    if (action == HoldAction.CANCEL) {
+                    long heldMs = gesture.duration();
+                    HoldAction action = gesture.release(holdButton, event, heldMs);
+                    if (action == HoldAction.LOCK) {
+                        handsFreeLocked = true;
+                        lockedStartMs = gesture.startedAt();
+                        Haptics.slide(this, v, HoldAction.LOCK);
+                    } else if (action == HoldAction.CANCEL) {
+                        if (!interrupted && heldMs >= 200) cancelSelection();
                         Haptics.releaseCancel(this, v);
                         if (!interrupted && heldMs < 200) CaptionService.inputFeedback = "按住时间太短，请重新说话";
                         startService(new Intent(this, CaptionService.class).setAction("cancel"));
                     } else {
-                        Haptics.releaseSend(this, v);
-                        startService(new Intent(this, CaptionService.class).setAction("stop")
-                            .putExtra("pressReturn", action == HoldAction.RETURN));
+                        sendDictation(action == HoldAction.RETURN, v);
                     }
                     ui.removeCallbacks(update);
                     ui.post(update);
@@ -695,7 +1112,7 @@ public class MainActivity extends Activity {
             LinearLayout empty = new LinearLayout(this);
             empty.setOrientation(LinearLayout.VERTICAL);
             empty.setGravity(Gravity.CENTER);
-            empty.setBackground(roundedStroke(CARD, 18, BORDER, 1f));
+            empty.setBackground(roundedStroke(CARD, 18, BORDER, 0.5f));
             empty.setPadding(dp(20), gap(28), dp(20), gap(28));
             TextView tv = label(empty, "暂无同步内容", 13f, MUTED, false);
             tv.setGravity(Gravity.CENTER);
@@ -706,7 +1123,7 @@ public class MainActivity extends Activity {
             final ClipboardStore.Item item = items.get(i);
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackground(roundedStroke(CARD, 18, BORDER, 1f));
+            card.setBackground(roundedStroke(CARD, 18, BORDER, 0.5f));
             card.setPadding(dp(14), gap(12), dp(14), gap(12));
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
             if (i > 0) clp.topMargin = gap(10);
@@ -978,7 +1395,7 @@ public class MainActivity extends Activity {
     }
 
     private void maybeAutoPushPhoneClipboard(boolean manual) {
-        if (clipPushInFlight || isFinishing() || isDestroyed() || (!manual && (CaptionService.running || isHolding))) {
+        if (clipPushInFlight || isFinishing() || isDestroyed() || (!manual && (CaptionService.running || gesture.active()))) {
             return;
         }
         String rawPair = prefs.getString("pair", "");
@@ -1243,7 +1660,7 @@ public class MainActivity extends Activity {
     }
 
     private void syncClipboardFromMac(boolean manual) {
-        if (clipSyncInFlight || (!manual && (checking || isHolding || CaptionService.running))) return;
+        if (clipSyncInFlight || (!manual && (checking || gesture.active() || CaptionService.running))) return;
         String raw = prefs.getString("pair", "");
         if (raw.isEmpty()) {
             if (manual) toast("未连接电脑");
@@ -1645,7 +2062,7 @@ public class MainActivity extends Activity {
     private final Runnable heartbeat = new Runnable() {
         public void run() {
             if (!foreground) return;
-            if (!CaptionService.running && !checking && !heartbeatInFlight && !isHolding) {
+            if (!CaptionService.running && !checking && !heartbeatInFlight && !gesture.active()) {
                 runSilentHeartbeat();
             }
             ui.postDelayed(this, HEARTBEAT_INTERVAL_MS);
@@ -1700,15 +2117,18 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(focusClipPush);
         cancelHeartbeat();
         autoConnectAttempted = false;
-        if (isHolding) {
-            isHolding = false;
-            holdAction = HoldAction.INPUT;
-            holdButton.setDragOffset(0f);
+        if (gesture.active() && !handsFreeLocked) {
+            gesture.reset(holdButton);
             startService(new Intent(this, CaptionService.class).setAction("cancel"));
         }
         ui.removeCallbacks(update);
         super.onPause();
     }
     @Override protected void onStop() { autoConnectAttempted = false; super.onStop(); }
-    @Override protected void onDestroy() { ui.removeCallbacksAndMessages(null); if (player != null) player.release(); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        MacControl.release(snapshotPair, snapshot);
+        ui.removeCallbacksAndMessages(null);
+        if (player != null) player.release();
+        super.onDestroy();
+    }
 }

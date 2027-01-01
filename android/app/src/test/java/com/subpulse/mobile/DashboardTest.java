@@ -14,27 +14,54 @@ import org.robolectric.annotation.GraphicsMode;
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk=35)
 public class DashboardTest {
-    @Test public void horizontalGesturesAreDeliberateAndReversible() {
-        for (int h : new int[]{125, 176, 426, 620}) {
+    @Test public void horizontalAndLockGesturesAreDeliberateAndReversible() {
+        for (int h : new int[]{125, 176, 206, 426, 620}) {
             assertEquals(HoldAction.INPUT, HoldAction.at(0, 0, h, HoldAction.INPUT));
-            assertEquals(HoldAction.INPUT, HoldAction.at(0, h, h, HoldAction.INPUT));
+            assertEquals(HoldAction.INPUT, HoldAction.at(0, .20f*h, h, HoldAction.INPUT));
+            assertEquals(HoldAction.INPUT, HoldAction.at(0, -h, h, HoldAction.INPUT));
             assertEquals(HoldAction.INPUT, HoldAction.at(.25f*h, 0, h, HoldAction.INPUT));
             assertEquals(HoldAction.INPUT, HoldAction.at(-.25f*h, 0, h, HoldAction.INPUT));
             assertEquals(HoldAction.CANCEL, HoldAction.at(-.45f*h, 0, h, HoldAction.INPUT));
             assertEquals(HoldAction.RETURN, HoldAction.at(.45f*h, 0, h, HoldAction.INPUT));
+            assertEquals(HoldAction.LOCK, HoldAction.at(0, .40f*h, h, HoldAction.INPUT));
+            assertEquals(HoldAction.LOCK, HoldAction.at(0, .25f*h, h, HoldAction.LOCK));
+            assertEquals(HoldAction.INPUT, HoldAction.at(0, .25f*h, h, HoldAction.INPUT));
             assertEquals(HoldAction.RETURN, HoldAction.at(.32f*h, 0, h, HoldAction.RETURN));
             assertEquals(HoldAction.INPUT, HoldAction.at(.32f*h, 0, h, HoldAction.INPUT));
             assertEquals(HoldAction.INPUT, HoldAction.at(0, 0, h, HoldAction.CANCEL));
             assertEquals(HoldAction.INPUT, HoldAction.at(0, 0, h, HoldAction.RETURN));
+            assertEquals(HoldAction.INPUT, HoldAction.at(0, 0, h, HoldAction.LOCK));
         }
         for (HoldAction action : HoldAction.values()) {
             assertEquals(HoldAction.CANCEL, HoldAction.release(true, 1200, action));
             assertEquals(HoldAction.CANCEL, HoldAction.release(false, 100, action));
             assertEquals(action, HoldAction.release(false, 1200, action));
         }
-        assertEquals("finish", CaptionService.finishCommand(false, true));
-        assertEquals("finish", CaptionService.finishCommand(true, false));
-        assertEquals("finish_return", CaptionService.finishCommand(true, true));
+    }
+
+    @Test public void finishNeverDropsRequestedOptionsAndSendsReturn() throws Exception {
+        var ready = new org.json.JSONObject().put("supportsReturn", true);
+        var intent = new android.content.Intent();
+        assertEquals("finish", new DictationRequest(intent).finishCommand(ready));
+        intent.putExtra("pressReturn", true);
+        assertEquals("finish_return", new DictationRequest(intent).finishCommand(ready));
+        intent.putExtra("attachClipboard", true);
+        assertNull(new DictationRequest(intent).finishCommand(ready));
+        ready.put("supportsClipboard", true).put("supportsSnapshot", true);
+        assertEquals("finish_clipboard", new DictationRequest(intent).finishCommand(ready));
+        String id = "a".repeat(32);
+        intent.putExtra("snapshot", id);
+        assertEquals("finish_clipboard@" + id, new DictationRequest(intent).finishCommand(ready));
+        ready.put("supportsClipboardReturn", true);
+        assertEquals("finish_clipboard_return@" + id, new DictationRequest(intent).finishCommand(ready));
+        intent.putExtra("translateOnce", true);
+        assertNull(new DictationRequest(intent).finishCommand(ready));
+        ready.put("supportsTranslate", true);
+        assertEquals("finish+clip+return+translate@" + id, new DictationRequest(intent).finishCommand(ready));
+        intent.putExtra("snapshot", "invalid");
+        assertEquals("finish+clip+translate", new DictationRequest(intent).finishCommand(ready));
+        intent.putExtra("attachClipboard", false);
+        assertEquals("finish+return+translate", new DictationRequest(intent).finishCommand(ready));
     }
 
     @Test @Config(qualifiers="w360dp-h792dp-port-xxhdpi")
@@ -61,8 +88,79 @@ public class DashboardTest {
                 var intent = app.getNextStartedService();
                 assertEquals(dx < 0 || dx == 2 ? "cancel" : "stop", intent.getAction());
                 assertEquals(dx == 270, intent.getBooleanExtra("pressReturn", false));
+                assertFalse(intent.getBooleanExtra("attachClipboard", false));
                 assertNull(app.getNextStartedService());
             }
+            // Arm both one-shot capsules: explicit cancel clears both, right-swipe sends all flags & auto-resets.
+            assertFalse(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
+            assertFalse(a.translatePill.createAccessibilityNodeInfo().isChecked());
+            a.attachClipPill.performClick();
+            a.translatePill.performClick();
+            assertTrue(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
+            assertTrue(a.translatePill.createAccessibilityNodeInfo().isChecked());
+            touch(a, MotionEvent.ACTION_DOWN, 420, 210);
+            assertEquals("INPUT", app.getNextStartedService().getStringExtra("mode"));
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(600));
+            touch(a, MotionEvent.ACTION_MOVE, 150, 210);
+            touch(a, MotionEvent.ACTION_UP, 150, 210);
+            assertEquals("cancel", app.getNextStartedService().getAction());
+            assertFalse(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
+            assertFalse(a.translatePill.createAccessibilityNodeInfo().isChecked());
+            a.attachClipPill.performClick();
+            a.translatePill.performClick();
+            touch(a, MotionEvent.ACTION_DOWN, 420, 210);
+            app.getNextStartedService();
+            touch(a, MotionEvent.ACTION_UP, 420, 210);
+            assertEquals("cancel", app.getNextStartedService().getAction());
+            assertTrue(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
+            assertTrue(a.translatePill.createAccessibilityNodeInfo().isChecked());
+
+            touch(a, MotionEvent.ACTION_DOWN, 420, 210);
+            assertEquals("INPUT", app.getNextStartedService().getStringExtra("mode"));
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(600));
+            touch(a, MotionEvent.ACTION_MOVE, 690, 210);
+            touch(a, MotionEvent.ACTION_UP, 690, 210);
+            var combo = app.getNextStartedService();
+            assertEquals("stop", combo.getAction());
+            assertTrue(combo.getBooleanExtra("pressReturn", false));
+            assertTrue(combo.getBooleanExtra("attachClipboard", false));
+            assertTrue(combo.getBooleanExtra("translateOnce", false));
+            assertFalse(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
+            assertFalse(a.translatePill.createAccessibilityNodeInfo().isChecked());
+
+            // A failed connection before submission restores the selection without replaying the recording.
+            android.os.ResultReceiver retry = combo.getParcelableExtra("retry");
+            assertNotNull(retry);
+            retry.send(1, null);
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertTrue(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
+            assertTrue(a.translatePill.createAccessibilityNodeInfo().isChecked());
+            assertNull(app.getNextStartedService());
+            a.attachClipPill.performClick();
+            a.translatePill.performClick();
+
+            // Swipe up locks hands-free mode without stopping the service.
+            touch(a, MotionEvent.ACTION_DOWN, 420, 210);
+            assertEquals("INPUT", app.getNextStartedService().getStringExtra("mode"));
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(600));
+            touch(a, MotionEvent.ACTION_MOVE, 420, 20);
+            touch(a, MotionEvent.ACTION_UP, 420, 20);
+            assertNull(app.getNextStartedService());
+            assertEquals(3, a.remoteKeysRow.getChildCount());
+            a.lockedControls.getChildAt(2).performClick();
+            var lockedSend = app.getNextStartedService();
+            assertEquals("stop", lockedSend.getAction());
+            assertTrue(lockedSend.getBooleanExtra("pressReturn", false));
+            touch(a, MotionEvent.ACTION_DOWN, 420, 210);
+            app.getNextStartedService();
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(600));
+            touch(a, MotionEvent.ACTION_UP, 420, 20);
+            a.translatePill.performClick();
+            a.attachClipPill.performClick();
+            a.lockedControls.getChildAt(0).performClick();
+            assertEquals("cancel", app.getNextStartedService().getAction());
+            assertFalse(a.attachClipPill.createAccessibilityNodeInfo().isChecked());
+            assertFalse(a.translatePill.createAccessibilityNodeInfo().isChecked());
         }
     }
 
@@ -221,7 +319,12 @@ public class DashboardTest {
                 assertEquals(legacy.toUri(), device.toUri());
                 device.save(prefs);
                 assertEquals(device.platform, Pairing.saved(prefs).platform);
-                assertEquals(device.platform, device.withHost("192.168.0.31").platform);
+                var changedHost = new org.json.JSONObject(raw.toString()).put("host", "192.168.0.31");
+                var rediscovered = Pairing.fromDiscoveryJson(changedHost.toString(), prefs, device.pin);
+                assertNotNull(rediscovered);
+                assertEquals("192.168.0.31", rediscovered.host);
+                assertEquals(device.platform, rediscovered.platform);
+                assertEquals(device.token, rediscovered.token);
                 screen.update.run();
                 assertEquals(label + " · 局域网自动连接", screen.cardLabel.getText().toString());
                 screen.ui.removeCallbacks(screen.update);
@@ -262,13 +365,17 @@ public class DashboardTest {
     @Test
     public void hapticWaveformsAndOutcomeClassification() {
         long[][] timings = {
-            Haptics.PRESS_START_TIMINGS, Haptics.CANCEL_ENTER_TIMINGS, Haptics.CANCEL_EXIT_TIMINGS,
+            Haptics.PRESS_START_TIMINGS, Haptics.CANCEL_ENTER_TIMINGS, Haptics.RETURN_ENTER_TIMINGS,
+            Haptics.CLIPBOARD_ENTER_TIMINGS, Haptics.LOCK_ENTER_TIMINGS, Haptics.TAP_KEY_TIMINGS,
+            Haptics.CANCEL_EXIT_TIMINGS,
             Haptics.RELEASE_SEND_TIMINGS, Haptics.RELEASE_CANCEL_TIMINGS,
             Haptics.RESULT_INSERTED_TIMINGS, Haptics.RESULT_COPIED_TIMINGS,
             Haptics.RESULT_WARNING_TIMINGS, Haptics.RESULT_ERROR_TIMINGS
         };
         int[][] amps = {
-            Haptics.PRESS_START_AMPS, Haptics.CANCEL_ENTER_AMPS, Haptics.CANCEL_EXIT_AMPS,
+            Haptics.PRESS_START_AMPS, Haptics.CANCEL_ENTER_AMPS, Haptics.RETURN_ENTER_AMPS,
+            Haptics.CLIPBOARD_ENTER_AMPS, Haptics.LOCK_ENTER_AMPS, Haptics.TAP_KEY_AMPS,
+            Haptics.CANCEL_EXIT_AMPS,
             Haptics.RELEASE_SEND_AMPS, Haptics.RELEASE_CANCEL_AMPS,
             Haptics.RESULT_INSERTED_AMPS, Haptics.RESULT_COPIED_AMPS,
             Haptics.RESULT_WARNING_AMPS, Haptics.RESULT_ERROR_AMPS

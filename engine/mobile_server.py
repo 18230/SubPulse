@@ -208,6 +208,39 @@ async def run(host, reset=False, allow_input_default=False):
     clips = deque()
     epoch = secrets.token_hex(12)
     revision = 0
+    pending_replies = {}
+
+    async def ask_mac(event, **payload):
+        request = secrets.token_hex(16)
+        future = asyncio.get_running_loop().create_future()
+        pending_replies[request] = future
+        try:
+            emit(event, request=request, **payload)
+            return await asyncio.wait_for(future, timeout=2)
+        except TimeoutError:
+            return {}
+        finally:
+            pending_replies.pop(request, None)
+
+    target_label = ""
+
+    # Older clients use named commands. Normalize both formats to the same flags.
+    legacy_finish = {
+        "finish": (),
+        "finish_return": ("return",),
+        "finish_clipboard": ("clip",),
+        "finish_clipboard_return": ("clip", "return"),
+    }
+
+    def parse_finish(cmd):
+        flags = legacy_finish.get(cmd)
+        if flags is None:
+            if not cmd.startswith("finish+"):
+                return None
+            flags = set(cmd[7:].split("+"))
+            if not flags <= {"clip", "return", "translate"}:
+                return None
+        return ("return" in flags, "clip" in flags, "translate" in flags)
 
     def changed(entry):
         nonlocal revision
@@ -349,6 +382,23 @@ async def run(host, reset=False, allow_input_default=False):
                         latest_id = clips[-1]["id"] if clips else 0
                         items = [public_clip(c) for c in clips if c["rev"] > since]
                         await ws.send(json.dumps({"type": "clips", "latestId": latest_id, "items": items, "epoch": epoch, "revision": revision}))
+                    elif op == "current":
+                        # Only an explicit attachment request reads and freezes clipboard contents.
+                        reply = {}
+                        if req.get("capture") is True and allow_input:
+                            reply = await ask_mac("capture_clip", device=device)
+                        if device not in devices.trusted:
+                            return
+                        await ws.send(json.dumps({
+                            "type": "current", "kind": reply.get("kind", "none"),
+                            "preview": reply.get("preview", ""), "snapshot": reply.get("snapshot", ""),
+                            "targetLabel": target_label,
+                        }))
+                    elif op == "release":
+                        token = req.get("snapshot")
+                        if isinstance(token, str) and re.fullmatch("[a-f0-9]{32}", token):
+                            emit("release_clip", device=device, snapshot=token)
+                        await ws.send('{"type":"released"}')
                     elif op == "image":
                         try:
                             target_id = int(req.get("id") or 0)
@@ -468,6 +518,20 @@ async def run(host, reset=False, allow_input_default=False):
                     elif op == "unpin":
                         emit("clip_unpin")
                         await ws.send(json.dumps({"type": "pin_ok"}))
+                    elif op == "key":
+                        key = req.get("key")
+                        if not allow_input:
+                            await ws.send(json.dumps({"type": "key_error", "message": "请先在电脑端允许语音输入"}))
+                            continue
+                        if key not in ("undo", "backspace", "return"):
+                            await ws.send(json.dumps({"type": "key_error", "message": "不支持的按键"}))
+                            continue
+                        reply = await ask_mac("remote_key", key=key, deadline=time.time() + 1.8)
+                        if reply.get("ok") is True:
+                            await ws.send(json.dumps({"type": "key_ok", "key": key}))
+                        else:
+                            await ws.send(json.dumps({"type": "key_error",
+                                                      "message": reply.get("message", "电脑未确认按键，请检查输入框")}))
                     elif op == "deliver":
                         kind = req.get("kind")
                         if kind == "text":
@@ -505,6 +569,11 @@ async def run(host, reset=False, allow_input_default=False):
             generation += 1
             emit("connected", session=generation, mode=mode)
             await ws.send(json.dumps({"type": "ready", "supportsReturn": mode == "dictation",
+                                      "supportsSnapshot": mode == "dictation",
+                                      "supportsClipboard": mode == "dictation",
+                                      "supportsClipboardReturn": mode == "dictation",
+                                      "supportsTranslate": mode == "dictation",
+                                      "targetLabel": target_label,
                                       "supportsBatch": mode == "dictation", "supportsBatchLength": mode == "dictation"}))
             first = True
             # Allow a bounded startup burst for audio recorded during the TLS handshake.
@@ -526,7 +595,9 @@ async def run(host, reset=False, allow_input_default=False):
                             return
                         if isinstance(part, str):
                             action, sep, size = part.partition(":")
-                            if action not in ("finish", "finish_return"):
+                            action, marker, snapshot = action.partition("@")
+                            parsed = parse_finish(action)
+                            if parsed is None or (marker and (not parsed[1] or not re.fullmatch("[a-f0-9]{32}", snapshot))):
                                 await ws.close(4003, "invalid finish")
                                 return
                             if sep and size != str(len(pcm)):
@@ -541,17 +612,27 @@ async def run(host, reset=False, allow_input_default=False):
                         if not pcm:
                             deadline = time.monotonic() + 30
                         pcm.extend(part)
+                    # Options must precede the first audio segment, even on a long hold.
+                    emit("options", session=generation, device=device, snapshot=snapshot,
+                         pressReturn=parsed[0], attachClipboard=parsed[1], translate=parsed[2])
                     for start in range(0, len(pcm), 32000):
                         emit("pcm", session=generation, data=base64.b64encode(pcm[start:start+32000]).decode())
                         await asyncio.sleep(0)
-                    emit("finish", session=generation, pressReturn=action == "finish_return")
+                    emit("finish", session=generation)
                     await asyncio.wait_for(ws.wait_closed(), timeout=60 + len(pcm) // 64000)
                     break
                 first = False
-                if mode == "dictation" and frame in ("finish", "finish_return"):
-                    emit("finish", session=generation, pressReturn=frame == "finish_return")
-                    await asyncio.wait_for(ws.wait_closed(), timeout=15)
-                    break
+                if mode == "dictation" and isinstance(frame, str):
+                    parsed = parse_finish(frame)
+                    if parsed is not None:
+                        if parsed[1] or parsed[2]:
+                            await ws.send(json.dumps({"type": "finished", "outcome": "failed",
+                                                      "message": "请更新手机端后再附加或翻译，未输入或回车"}))
+                            break
+                        emit("options", session=generation, pressReturn=parsed[0])
+                        emit("finish", session=generation)
+                        await asyncio.wait_for(ws.wait_closed(), timeout=15)
+                        break
                 if not isinstance(frame, bytes) or len(frame) != 1280:
                     await ws.close(4003, "expected 40ms PCM16 mono")
                     break
@@ -601,6 +682,16 @@ async def run(host, reset=False, allow_input_default=False):
                     continue
                 if msg.get("type") == "clip":
                     store_clip(msg)
+                    continue
+                if msg.get("type") == "reply":
+                    future = pending_replies.get(msg.get("request"))
+                    if future is not None and not future.done():
+                        future.set_result(msg)
+                    continue
+                if msg.get("type") == "target_label":
+                    lbl = str(msg.get("label", "")).strip()[:12]
+                    if lbl:
+                        target_label = lbl
                     continue
                 if msg.get("type") == "clip_update":
                     try:

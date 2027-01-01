@@ -2,17 +2,16 @@ import AppKit
 import AudioToolbox
 import CoreAudio
 import Foundation
+import ImageIO
 
-/// Tracks when the user actually copies plain text or images/screenshots so recent
-/// clipboard items can be combined with phone dictation without re-attaching SubPulse's own writes.
+/// Clipboard sync observes user changes. Dictation only consumes explicit, device-bound snapshots.
 @MainActor
-final class ClipboardRecencyTracker {
-    enum RecentClipboard {
+final class ClipboardTracker {
+    enum Item {
         case text(String)
         case image(snapshot: VoiceInput.PasteboardSnapshot, byteCount: Int)
     }
 
-    nonisolated static let defaultWindowSeconds: TimeInterval = 15
     nonisolated static let defaultMaxChars = 4000
 
     private static let excludedTypes: [NSPasteboard.PasteboardType] = [
@@ -36,27 +35,52 @@ final class ClipboardRecencyTracker {
     ]
 
     private let board: NSPasteboard
-    private let windowSeconds: TimeInterval
-    private let maxChars: Int
-    private let now: () -> Date
     private var lastObservedChange: Int
-    private var ignoredChanges: Set<Int> = []
-    private var lastUserCopyAt: Date?
-    private var lastUserItem: RecentClipboard?
     private var timer: Timer?
-    var onUserCopy: ((RecentClipboard) -> Void)?
+    private var snapshots: [String: (id: String, item: Item)] = [:]
+    var onUserCopy: ((Item) -> Void)?
 
-    init(
-        board: NSPasteboard = .general,
-        windowSeconds: TimeInterval = ClipboardRecencyTracker.defaultWindowSeconds,
-        maxChars: Int = ClipboardRecencyTracker.defaultMaxChars,
-        now: @escaping () -> Date = Date.init
-    ) {
+    init(board: NSPasteboard = .general) {
         self.board = board
-        self.windowSeconds = windowSeconds
-        self.maxChars = maxChars
-        self.now = now
-        self.lastObservedChange = board.changeCount
+        lastObservedChange = board.changeCount
+    }
+
+    func capture(device: String, id: String) -> Item? {
+        snapshots[device] = nil
+        let revision = board.changeCount
+        guard let item = extractCurrentItem(), board.changeCount == revision else { return nil }
+        let frozen: Item
+        switch item {
+        case .text(let text):
+            frozen = .text(String(text.prefix(Self.defaultMaxChars + 1)))
+        case .image(let snapshot, _):
+            // A Finder URL alone would paste a different image if the file were replaced.
+            guard let pairs = snapshot.items.first else { return nil }
+            if let path = pairs.first(where: { $0.0 == .fileURL })?.1 {
+                guard let url = URL(dataRepresentation: path, relativeTo: nil), url.isFileURL,
+                      let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                      info.isRegularFile == true, let size = info.fileSize, size <= 20 * 1024 * 1024,
+                      let data = try? Data(contentsOf: url), data.count == size,
+                      let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let type = CGImageSourceGetType(source) else { return nil }
+                let image = VoiceInput.PasteboardSnapshot(items: [[(NSPasteboard.PasteboardType(type as String), data)]])
+                frozen = .image(snapshot: image, byteCount: size)
+            } else {
+                frozen = item
+            }
+        }
+        snapshots[device] = (id, frozen)
+        return frozen
+    }
+
+    @discardableResult
+    func take(device: String, id: String) -> Item? {
+        guard snapshots[device]?.id == id else { return nil }
+        return snapshots.removeValue(forKey: device)?.item
+    }
+
+    func retainSnapshots(for devices: Set<String>) {
+        snapshots = snapshots.filter { devices.contains($0.key) }
     }
 
     func start() {
@@ -72,13 +96,11 @@ final class ClipboardRecencyTracker {
     func stop() {
         timer?.invalidate()
         timer = nil
+        snapshots.removeAll()
     }
 
     func markInternalWrite(_ changeCount: Int) {
-        ignoredChanges.insert(changeCount)
-        if ignoredChanges.count > 64 {
-            ignoredChanges = Set(ignoredChanges.sorted().suffix(32))
-        }
+        // Polling only sees the latest revision. Never suppress a newer external copy.
         if changeCount == board.changeCount {
             lastObservedChange = changeCount
         }
@@ -90,50 +112,63 @@ final class ClipboardRecencyTracker {
         return Self.imageExtensions.contains(url.pathExtension.lowercased())
     }
 
-    func pollNow() {
-        let current = board.changeCount
-        guard current != lastObservedChange else {
-            if let copiedAt = lastUserCopyAt, now().timeIntervalSince(copiedAt) > windowSeconds {
-                clear()
-            }
-            return
-        }
-        lastObservedChange = current
-        if ignoredChanges.remove(current) != nil { return }
-        guard let items = board.pasteboardItems, let item = items.first else {
-            clear()
-            return
-        }
+    private func extractCurrentItem() -> Item? {
+        guard let items = board.pasteboardItems, let item = items.first else { return nil }
         if items.contains(where: { pbItem in Self.excludedTypes.contains(where: { pbItem.types.contains($0) }) }) {
-            clear()
-            return
+            return nil
         }
         if items.count == 1, isImageFileURL(item),
            let snapshot = VoiceInput.PasteboardSnapshot.capture(from: board) {
-            let entry: RecentClipboard = .image(snapshot: snapshot, byteCount: snapshot.totalBytes)
-            lastUserCopyAt = now()
-            lastUserItem = entry
-            onUserCopy?(entry)
-            return
+            return .image(snapshot: snapshot, byteCount: snapshot.totalBytes)
         }
         if let text = item.string(forType: .string),
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let entry: RecentClipboard = .text(text)
-            lastUserCopyAt = now()
-            lastUserItem = entry
-            onUserCopy?(entry)
-            return
+            return .text(text)
         }
         if Self.imageTypes.contains(where: { item.types.contains($0) }),
            let snapshot = VoiceInput.PasteboardSnapshot.capture(from: board) {
-            let entry: RecentClipboard = .image(snapshot: snapshot, byteCount: snapshot.totalBytes)
-            lastUserCopyAt = now()
-            lastUserItem = entry
-            onUserCopy?(entry)
-            return
+            return .image(snapshot: snapshot, byteCount: snapshot.totalBytes)
         }
-        clear()
+        return nil
     }
+
+    func pollNow() {
+        let current = board.changeCount
+        guard current != lastObservedChange else { return }
+        lastObservedChange = current
+        if let entry = extractCurrentItem() { onUserCopy?(entry) }
+    }
+
+    /// ImageIO reads dimensions without decoding pixels or producing a PNG.
+    nonisolated static func previewPayload(for item: Item?) -> (kind: String, preview: String) {
+        guard let item else { return ("none", "") }
+        switch item {
+        case .text(let raw):
+            let single = raw
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+            guard !single.isEmpty else { return ("none", "") }
+            let clipped = single.count > 48 ? String(single.prefix(48)) + "…" : single
+            return ("text", clipped)
+        case .image(let snapshot, _):
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            for (_, data) in snapshot.items.first ?? [] {
+                guard let source = CGImageSourceCreateWithData(data as CFData, options),
+                      let info = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+                      let w = info[kCGImagePropertyPixelWidth] as? Int,
+                      let h = info[kCGImagePropertyPixelHeight] as? Int else { continue }
+                return ("image", "图片（\(w)×\(h)）")
+            }
+            return ("image", "图片")
+        }
+    }
+
+    #if PIPELINE_TESTS
+    func currentItem() -> Item? { extractCurrentItem() }
+    #endif
 
     nonisolated static func pngData(from snapshot: VoiceInput.PasteboardSnapshot, maxBytes: Int = 10 * 1024 * 1024) -> (data: Data, width: Int, height: Int)? {
         guard let pairs = snapshot.items.first else { return nil }
@@ -185,27 +220,6 @@ final class ClipboardRecencyTracker {
             return true
         }
         return false
-    }
-
-    func recentItem() -> RecentClipboard? {
-        pollNow()
-        guard let copiedAt = lastUserCopyAt,
-              let item = lastUserItem,
-              now().timeIntervalSince(copiedAt) <= windowSeconds else {
-            clear()
-            return nil
-        }
-        return item
-    }
-
-    func recentText() -> String? {
-        guard case .text(let value)? = recentItem() else { return nil }
-        return value
-    }
-
-    func clear() {
-        lastUserCopyAt = nil
-        lastUserItem = nil
     }
 
     static func combine(speech: String, clipboard: String, maxChars: Int = defaultMaxChars) -> String {

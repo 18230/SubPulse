@@ -40,20 +40,8 @@ final class SettingsStore: ObservableObject {
         didSet { save(dictationPunctuation.rawValue, for: .dictationPunctuation) }
     }
 
-    @Published var translateVoiceInput: Bool {
-        didSet { save(translateVoiceInput, for: .translateVoiceInput) }
-    }
-
-    @Published var clipboardVoiceCombo: Bool {
-        didSet { save(clipboardVoiceCombo, for: .clipboardVoiceCombo) }
-    }
-
     @Published var duckVolumeWhileDictating: Bool {
         didSet { save(duckVolumeWhileDictating, for: .duckVolumeWhileDictating) }
-    }
-
-    @Published var syncClipboardToPhone: Bool {
-        didSet { save(syncClipboardToPhone, for: .syncClipboardToPhone) }
     }
 
     @Published var translateSyncedClipboard: Bool {
@@ -140,16 +128,20 @@ final class SettingsStore: ObservableObject {
         didSet { save(autoStartMobile, for: .autoStartMobile) }
     }
 
+    @Published var modelDownloadSource: ModelDownloadSource {
+        didSet { save(modelDownloadSource.rawValue, for: .modelDownloadSource) }
+    }
+
     @Published var isOverlayVisible: Bool = true
 
     private enum Key: String {
-        case model, mtModel, sourceLang, targetLang, translateVoiceInput, latencyMode, audioSource
+        case model, mtModel, sourceLang, targetLang, latencyMode, audioSource
         case formatDictationNumbers, cleanDictationFillers
-        case clipboardVoiceCombo, duckVolumeWhileDictating, dictationPunctuation
-        case syncClipboardToPhone, translateSyncedClipboard
+        case duckVolumeWhileDictating, dictationPunctuation
+        case translateSyncedClipboard
         case translationBackend, apiBaseURL, apiKey, apiModel
         case showOriginalLine, clickThrough, mobileDisplay
-        case allowVoiceInput, lastMobileHost, autoStartMobile
+        case allowVoiceInput, lastMobileHost, autoStartMobile, modelDownloadSource
         case overlayFontSize, overlayOpacity, overlayWidth
         case overlayOriginX, overlayOriginY
     }
@@ -159,6 +151,7 @@ final class SettingsStore: ObservableObject {
         self.allowVoiceInput = defaults.object(forKey: Key.allowVoiceInput.rawValue) as? Bool ?? true
         self.lastMobileHost = defaults.string(forKey: Key.lastMobileHost.rawValue) ?? ""
         self.autoStartMobile = defaults.object(forKey: Key.autoStartMobile.rawValue) as? Bool ?? true
+        self.modelDownloadSource = ModelDownloadSource(rawValue: defaults.string(forKey: Key.modelDownloadSource.rawValue) ?? "") ?? .official
         self.selectedModel = ASRModelOption(rawValue: defaults.string(forKey: Key.model.rawValue) ?? "") ?? .qwen06b4bit
         self.selectedMTModel = MTModelOption(rawValue: defaults.string(forKey: Key.mtModel.rawValue) ?? "") ?? .hymt2_18b_4bit
         self.sourceLanguage = SourceLanguageOption(rawValue: defaults.string(forKey: Key.sourceLang.rawValue) ?? "") ?? .auto
@@ -166,10 +159,7 @@ final class SettingsStore: ObservableObject {
         self.formatDictationNumbers = defaults.object(forKey: Key.formatDictationNumbers.rawValue) as? Bool ?? true
         self.cleanDictationFillers = defaults.object(forKey: Key.cleanDictationFillers.rawValue) as? Bool ?? false
         self.dictationPunctuation = DictationPunctuation(rawValue: defaults.string(forKey: Key.dictationPunctuation.rawValue) ?? "") ?? .concise
-        self.translateVoiceInput = defaults.object(forKey: Key.translateVoiceInput.rawValue) as? Bool ?? false
-        self.clipboardVoiceCombo = defaults.object(forKey: Key.clipboardVoiceCombo.rawValue) as? Bool ?? false
         self.duckVolumeWhileDictating = defaults.object(forKey: Key.duckVolumeWhileDictating.rawValue) as? Bool ?? true
-        self.syncClipboardToPhone = defaults.object(forKey: Key.syncClipboardToPhone.rawValue) as? Bool ?? true
         self.translateSyncedClipboard = defaults.object(forKey: Key.translateSyncedClipboard.rawValue) as? Bool ?? false
         self.latencyMode = LatencyMode(rawValue: defaults.string(forKey: Key.latencyMode.rawValue) ?? "") ?? .lowLatency
         self.audioSource = AudioSourceOption(rawValue: defaults.string(forKey: Key.audioSource.rawValue) ?? "") ?? .systemAudio

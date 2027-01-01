@@ -23,6 +23,13 @@ final class ModelDownload {
         child.executableURL = settings.pythonExecutableURL
         let script = settings.workerScriptURL.deletingLastPathComponent().appendingPathComponent("model_cache.py")
         child.arguments = ["-I", "-B", "-u", script.path, model]
+        var env = ProcessInfo.processInfo.environment
+        if let endpoint = settings.modelDownloadSource.endpoint {
+            env["HF_ENDPOINT"] = endpoint
+        } else {
+            env.removeValue(forKey: "HF_ENDPOINT")
+        }
+        child.environment = env
         let pipe = Pipe()
         child.standardOutput = pipe
         child.standardError = FileHandle.nullDevice
@@ -42,7 +49,7 @@ final class ModelDownload {
         if !finished {
             let detail = problem ?? "下载进程退出"
             throw NSError(domain: "SubPulse.Download", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "下载失败（\(detail)），请检查网络和磁盘空间后重试。"
+                NSLocalizedDescriptionKey: "下载失败（\(detail)），可尝试切换下载源或检查网络与磁盘空间后重试。"
             ])
         }
     }

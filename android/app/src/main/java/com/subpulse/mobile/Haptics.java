@@ -25,6 +25,15 @@ final class Haptics {
     static final long[] RETURN_ENTER_TIMINGS = {0, 42, 42, 62};
     static final int[] RETURN_ENTER_AMPS = {0, 200, 0, 255};
 
+    static final long[] CLIPBOARD_ENTER_TIMINGS = {0, 32, 34, 32};
+    static final int[] CLIPBOARD_ENTER_AMPS = {0, 185, 0, 215};
+
+    static final long[] LOCK_ENTER_TIMINGS = {0, 36, 36, 56};
+    static final int[] LOCK_ENTER_AMPS = {0, 195, 0, 245};
+
+    static final long[] TAP_KEY_TIMINGS = {0, 24};
+    static final int[] TAP_KEY_AMPS = {0, 175};
+
     static final long[] CANCEL_EXIT_TIMINGS = {0, 34};
     static final int[] CANCEL_EXIT_AMPS = {0, 175};
 
@@ -52,9 +61,23 @@ final class Haptics {
         play(ctx, view, PRESS_START_TIMINGS, PRESS_START_AMPS, HapticFeedbackConstants.LONG_PRESS, true);
     }
 
+    static void toggleClip(Context ctx, View view, boolean armed) {
+        if (armed) {
+            play(ctx, view, CLIPBOARD_ENTER_TIMINGS, CLIPBOARD_ENTER_AMPS, HapticFeedbackConstants.CLOCK_TICK, true);
+        } else {
+            play(ctx, view, CANCEL_EXIT_TIMINGS, CANCEL_EXIT_AMPS, HapticFeedbackConstants.CLOCK_TICK, true);
+        }
+    }
+
+    static void tapKey(Context ctx, View view) {
+        play(ctx, view, TAP_KEY_TIMINGS, TAP_KEY_AMPS, HapticFeedbackConstants.CLOCK_TICK, true);
+    }
+
     static void slide(Context ctx, View view, HoldAction action) {
         if (action == HoldAction.RETURN) {
             play(ctx, view, RETURN_ENTER_TIMINGS, RETURN_ENTER_AMPS, HapticFeedbackConstants.CLOCK_TICK, true);
+        } else if (action == HoldAction.LOCK) {
+            play(ctx, view, LOCK_ENTER_TIMINGS, LOCK_ENTER_AMPS, HapticFeedbackConstants.CLOCK_TICK, true);
         } else if (action == HoldAction.CANCEL) {
             play(ctx, view, CANCEL_ENTER_TIMINGS, CANCEL_ENTER_AMPS, HapticFeedbackConstants.CLOCK_TICK, true);
         } else {

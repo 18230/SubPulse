@@ -17,7 +17,8 @@ rsync -a --exclude='__pycache__' --exclude='*.pyc' --exclude='/site-packages/' \
 rsync -a --exclude='__pycache__' --exclude='*.pyc' --exclude='_virtualenv.*' \
     --exclude='/silero_vad/data/*.jit' --exclude='/silero_vad/data/*.safetensors' \
     --exclude='/silero_vad/data/silero_vad_*.onnx' "$SITE/" "$TARGET/lib/python3.13/site-packages/"
-cp "$ROOT"/engine/{asr_worker,model_cache,vad_worker,mobile_server}.py "$TARGET/"
+cp "$ROOT"/engine/{asr_worker,dictation_correction,model_cache,vad_worker,mobile_server}.py "$TARGET/"
+swift "$ROOT/scripts/dictation_sounds.swift" > "$TARGET/dictation_sounds.txt"
 # Fail loudly if any bundled native binary requires newer than macOS 14.0.
 python3 - "$TARGET" <<'PY'
 import glob, re, subprocess, sys
