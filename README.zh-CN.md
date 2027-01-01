@@ -8,7 +8,7 @@
 
 基于 Apple Silicon 本地 MLX 推理（`Qwen3-ASR` + `Hy-MT2`）。模型下载完成后，实时字幕与语音输入可完全离线运行。
 
-[**下载 Mac 版**](https://subpulse.geekicool.com/download/mac) · [**下载 Android APK**](https://subpulse.geekicool.com/download/android) · [**Release 页面**](https://github.com/18230/SubPulse/releases/latest) · [**官网**](https://subpulse.geekicool.com/zh-Hans/) · [**English**](README.md) · [**安装说明**](安装说明.txt)
+[**下载 Mac 版**](https://subpulse.geekicool.com/download/mac) · [**下载 Android APK**](https://subpulse.geekicool.com/download/android) · [**网页版入口**](https://subpulse.geekicool.com/m/) · [**Release 页面**](https://github.com/18230/SubPulse/releases/latest) · [**官网**](https://subpulse.geekicool.com/zh-Hans/) · [**English**](README.md) · [**安装说明**](安装说明.txt)
 
 <br />
 
@@ -72,6 +72,10 @@
 1. 安装最新 APK，确保手机与 Mac 连接同一局域网并开启 Mac 的「手机服务」。
 2. 手机会自动发现电脑，核对设备编号后在 Mac **设置 → 语音与手机** 点击 **允许**。
 3. 电脑实时字幕显示在电脑，手机实时字幕显示在手机；语音输入与剪贴板双向互通。
+
+### 网页版入口（iPhone / 任意手机浏览器）
+
+无需装 App、无需装证书、无需扫码：与 Mac 连接同一 Wi-Fi 后打开 [**subpulse.geekicool.com/m/**](https://subpulse.geekicool.com/m/)（可「添加到主屏幕」），通过**纯局域网 WebRTC DataChannel** 直连 Mac 使用语音输入与剪贴板双向同步（无 TURN 公网中转，语音与剪贴板不经过公网服务器）。首次连接在 Mac **设置 → 语音与手机** 点「允许」即可（列表内标记 **网页**）。
 
 > 完整操作与手势说明见 [安装说明.txt](安装说明.txt)。
 

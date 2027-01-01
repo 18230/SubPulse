@@ -18,12 +18,18 @@ rsync -a --exclude='__pycache__' --exclude='*.pyc' --exclude='_virtualenv.*' \
     --exclude='/silero_vad/data/*.jit' --exclude='/silero_vad/data/*.safetensors' \
     --exclude='/silero_vad/data/silero_vad_*.onnx' "$SITE/" "$TARGET/lib/python3.13/site-packages/"
 cp "$ROOT"/engine/{asr_worker,dictation_correction,model_cache,vad_worker,mobile_server}.py "$TARGET/"
+if [[ -d "$ROOT/engine/webrtc_bridge" ]] && command -v go >/dev/null 2>&1; then
+    (cd "$ROOT/engine/webrtc_bridge" && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$TARGET/subpulse-webrtc" .)
+elif [[ -x "$ROOT/engine/webrtc_bridge/subpulse-webrtc" ]]; then
+    cp "$ROOT/engine/webrtc_bridge/subpulse-webrtc" "$TARGET/subpulse-webrtc"
+fi
 swift "$ROOT/scripts/dictation_sounds.swift" > "$TARGET/dictation_sounds.txt"
 # Fail loudly if any bundled native binary requires newer than macOS 14.0.
 python3 - "$TARGET" <<'PY'
 import glob, re, subprocess, sys
 target = sys.argv[1]
 files = ([f"{target}/bin/python3.13"] +
+         ([f"{target}/subpulse-webrtc"] if __import__("os").path.isfile(f"{target}/subpulse-webrtc") else []) +
          glob.glob(f"{target}/**/*.so", recursive=True) +
          glob.glob(f"{target}/**/*.dylib", recursive=True))
 bad = []

@@ -1,0 +1,1035 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/pion/ice/v4"
+	"github.com/pion/webrtc/v4"
+)
+
+const (
+	maxDictationBytes = 5 * 60 * 16000 * 2 // 5 minutes PCM16 16kHz mono
+	maxImageBytes     = 10 * 1024 * 1024
+	maxClipItems      = 10
+	chunkSize         = 32000
+	controlLabel      = "control"
+	dictationLabel    = "dictation"
+)
+
+var (
+	hex32Re = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	hex64Re = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	pngSig  = []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
+)
+
+type DeviceRecord struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	IP   string `json:"ip"`
+	TS   int64  `json:"ts"`
+}
+
+type ClipItem struct {
+	ID         int64  `json:"id"`
+	Kind       string `json:"kind"`
+	Text       string `json:"text,omitempty"`
+	Original   string `json:"original,omitempty"`
+	Translated bool   `json:"translated,omitempty"`
+	Bytes      int    `json:"bytes,omitempty"`
+	TS         int64  `json:"ts"`
+	Path       string `json:"-"`
+}
+
+type pendingOffer struct {
+	ReqID      string `json:"reqId"`
+	DeviceID   string `json:"deviceId"`
+	DeviceName string `json:"deviceName"`
+	OfferSDP   string `json:"offerSdp"`
+}
+
+type answerItem struct {
+	ReqID     string `json:"reqId"`
+	AnswerSDP string `json:"answerSdp"`
+}
+
+type peerConn struct {
+	id         string
+	deviceID   string
+	deviceName string
+	pc         *webrtc.PeerConnection
+	ctrl       *webrtc.DataChannel
+	dict       *webrtc.DataChannel
+	mu         sync.Mutex
+	activeGen  int
+	holding    bool
+	pcm        []byte
+	closed     bool
+}
+
+type Bridge struct {
+	pairingDir string
+	clipsDir   string
+	signalURL  string
+	macID      string
+	macName    string
+
+	outMu sync.Mutex
+
+	mu               sync.Mutex
+	allowInput       bool
+	targetLabel      string
+	translateEnabled bool
+	trusted          map[string]DeviceRecord
+	pending          map[string]DeviceRecord
+	peers            map[string]*peerConn // by deviceID (active peer)
+	allPeers         map[*peerConn]struct{}
+	clips            []ClipItem
+	replies          map[string]chan map[string]any
+	answersQueue     []answerItem
+	generation       int
+	activeDictPeer   *peerConn
+	activeDictGen    int
+	lastClipID       int64
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (b *Bridge) emit(event string, fields map[string]any) {
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	fields["event"] = event
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return
+	}
+	b.outMu.Lock()
+	defer b.outMu.Unlock()
+	_, _ = os.Stdout.Write(append(raw, '\n'))
+}
+
+func (b *Bridge) loadOrCreateMacID() {
+	p := filepath.Join(b.pairingDir, "webrtc_mac_id")
+	if data, err := os.ReadFile(p); err == nil {
+		id := strings.TrimSpace(string(data))
+		if len(id) >= 16 && len(id) <= 64 {
+			b.macID = id
+			return
+		}
+	}
+	b.macID = randomHex(16)
+	_ = os.WriteFile(p, []byte(b.macID), 0o600)
+}
+
+func (b *Bridge) loadTrusted() {
+	p := filepath.Join(b.pairingDir, "web_devices.json")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var list []DeviceRecord
+	if err := json.Unmarshal(data, &list); err != nil {
+		return
+	}
+	for _, d := range list {
+		if hex64Re.MatchString(d.ID) {
+			b.trusted[d.ID] = d
+		}
+	}
+}
+
+func (b *Bridge) saveTrustedLocked() {
+	list := make([]DeviceRecord, 0, len(b.trusted))
+	for _, d := range b.trusted {
+		list = append(list, d)
+	}
+	raw, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := filepath.Join(b.pairingDir, "web_devices.json.tmp")
+	p := filepath.Join(b.pairingDir, "web_devices.json")
+	if os.WriteFile(tmp, raw, 0o600) == nil {
+		_ = os.Rename(tmp, p)
+	}
+}
+
+func (b *Bridge) emitDevices() {
+	b.mu.Lock()
+	pend := make([]DeviceRecord, 0, len(b.pending))
+	for _, d := range b.pending {
+		pend = append(pend, d)
+	}
+	trus := make([]DeviceRecord, 0, len(b.trusted))
+	for _, d := range b.trusted {
+		trus = append(trus, d)
+	}
+	b.mu.Unlock()
+	b.emit("devices", map[string]any{"pending": pend, "trusted": trus})
+}
+
+func (b *Bridge) sendJSON(dc *webrtc.DataChannel, payload map[string]any) {
+	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	_ = dc.SendText(string(raw))
+}
+
+func (b *Bridge) broadcastCtrl(payload map[string]any) {
+	b.mu.Lock()
+	var targets []*webrtc.DataChannel
+	for devID, pc := range b.peers {
+		if _, ok := b.trusted[devID]; ok && pc.ctrl != nil {
+			targets = append(targets, pc.ctrl)
+		}
+	}
+	b.mu.Unlock()
+	for _, dc := range targets {
+		b.sendJSON(dc, payload)
+	}
+}
+
+func filterHostOnlySDP(sdp string) string {
+	lines := strings.Split(sdp, "\n")
+	out := make([]string, 0, len(lines))
+	for _, raw := range lines {
+		line := strings.TrimSuffix(raw, "\r")
+		if strings.HasPrefix(line, "a=candidate:") {
+			lower := strings.ToLower(line)
+			if !strings.Contains(lower, " typ host") {
+				continue
+			}
+			// Keep only private/link-local/mDNS host candidates.
+			fields := strings.Fields(line)
+			if len(fields) >= 5 {
+				addr := strings.ToLower(fields[4])
+				allowed := strings.HasSuffix(addr, ".local") ||
+					strings.HasPrefix(addr, "192.168.") ||
+					strings.HasPrefix(addr, "10.") ||
+					strings.HasPrefix(addr, "fe80:") ||
+					strings.HasPrefix(addr, "fc") ||
+					strings.HasPrefix(addr, "fd") ||
+					is172Private(addr)
+				if !allowed {
+					continue
+				}
+			}
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\r\n")
+}
+
+func is172Private(addr string) bool {
+	if !strings.HasPrefix(addr, "172.") {
+		return false
+	}
+	parts := strings.SplitN(addr, ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	n, err := strconv.Atoi(parts[1])
+	return err == nil && n >= 16 && n <= 31
+}
+
+func parseFinish(action string) (ok, pressReturn, attachClip, translate bool) {
+	if action == "finish" {
+		return true, false, false, false
+	}
+	if !strings.HasPrefix(action, "finish_") {
+		return false, false, false, false
+	}
+	parts := strings.Split(action[len("finish_"):], "_")
+	seen := map[string]bool{}
+	for _, p := range parts {
+		switch p {
+		case "return", "clip", "translate":
+			if seen[p] {
+				return false, false, false, false
+			}
+			seen[p] = true
+		default:
+			return false, false, false, false
+		}
+	}
+	return true, seen["return"], seen["clip"], seen["translate"]
+}
+
+func (b *Bridge) handleOffer(offer pendingOffer) {
+	if !hex64Re.MatchString(offer.DeviceID) || offer.OfferSDP == "" {
+		return
+	}
+	se := webrtc.SettingEngine{}
+	se.SetIncludeLoopbackCandidate(false)
+	se.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly)
+	se.SetInterfaceFilter(func(ifaceName string) bool {
+		return strings.HasPrefix(ifaceName, "en")
+	})
+	api := webrtc.NewAPI(webrtc.WithSettingEngine(se))
+
+	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: []webrtc.ICEServer{}})
+	if err != nil {
+		return
+	}
+
+	p := &peerConn{
+		id:         offer.ReqID,
+		deviceID:   offer.DeviceID,
+		deviceName: strings.TrimSpace(offer.DeviceName),
+		pc:         pc,
+	}
+	if p.deviceName == "" {
+		p.deviceName = "网页端"
+	}
+
+	b.mu.Lock()
+	b.allPeers[p] = struct{}{}
+	b.mu.Unlock()
+
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateDisconnected {
+			b.cleanupPeer(p)
+		}
+	})
+
+	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		switch dc.Label() {
+		case controlLabel:
+			p.mu.Lock()
+			p.ctrl = dc
+			p.mu.Unlock()
+			b.attachControl(p, dc)
+		case dictationLabel:
+			p.mu.Lock()
+			p.dict = dc
+			p.mu.Unlock()
+			b.attachDictation(p, dc)
+		}
+	})
+
+	cleanOffer := filterHostOnlySDP(offer.OfferSDP)
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: cleanOffer}); err != nil {
+		_ = pc.Close()
+		b.cleanupPeer(p)
+		return
+	}
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		_ = pc.Close()
+		b.cleanupPeer(p)
+		return
+	}
+	gatherDone := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(answer); err != nil {
+		_ = pc.Close()
+		b.cleanupPeer(p)
+		return
+	}
+	select {
+	case <-gatherDone:
+	case <-time.After(2500 * time.Millisecond):
+	}
+	local := pc.LocalDescription()
+	if local == nil {
+		_ = pc.Close()
+		b.cleanupPeer(p)
+		return
+	}
+	filtered := filterHostOnlySDP(local.SDP)
+	b.mu.Lock()
+	b.answersQueue = append(b.answersQueue, answerItem{ReqID: offer.ReqID, AnswerSDP: filtered})
+	b.mu.Unlock()
+}
+
+func (b *Bridge) cleanupPeer(p *peerConn) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	dictGen := p.activeGen
+	p.holding = false
+	p.pcm = nil
+	p.activeGen = 0
+	p.mu.Unlock()
+
+	_ = p.pc.Close()
+
+	b.mu.Lock()
+	delete(b.allPeers, p)
+	if cur, ok := b.peers[p.deviceID]; ok && cur == p {
+		delete(b.peers, p.deviceID)
+	}
+	disconnectGen := 0
+	if b.activeDictPeer == p && dictGen != 0 {
+		disconnectGen = dictGen
+		b.activeDictPeer = nil
+		b.activeDictGen = 0
+	}
+	b.mu.Unlock()
+
+	if disconnectGen != 0 {
+		b.emit("disconnected", map[string]any{"session": disconnectGen})
+	}
+}
+
+func (b *Bridge) attachControl(p *peerConn, dc *webrtc.DataChannel) {
+	dc.OnOpen(func() {
+		b.registerOrAuthPeer(p)
+	})
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if msg.IsString {
+			b.handleControlMsg(p, dc, msg.Data)
+		}
+	})
+}
+
+func (b *Bridge) registerOrAuthPeer(p *peerConn) {
+	b.mu.Lock()
+	if old, ok := b.peers[p.deviceID]; ok && old != p {
+		go b.cleanupPeer(old)
+	}
+	b.peers[p.deviceID] = p
+	_, isTrusted := b.trusted[p.deviceID]
+	if isTrusted {
+		rec := b.trusted[p.deviceID]
+		rec.IP = "WebRTC 局域网"
+		rec.TS = time.Now().Unix()
+		b.trusted[p.deviceID] = rec
+		b.saveTrustedLocked()
+		lbl := b.targetLabel
+		tr := b.translateEnabled
+		items := append([]ClipItem(nil), b.clips...)
+		allow := b.allowInput
+		b.mu.Unlock()
+		b.sendJSON(p.ctrl, map[string]any{
+			"type":             "auth",
+			"state":            "trusted",
+			"targetLabel":      lbl,
+			"translateEnabled": tr,
+			"allowInput":       allow,
+		})
+		b.sendJSON(p.ctrl, map[string]any{"type": "clip_list", "items": items})
+		b.emit("seen", map[string]any{"peer": p.deviceName})
+		return
+	}
+	if _, alreadyPending := b.pending[p.deviceID]; !alreadyPending && len(b.pending) < 12 {
+		b.pending[p.deviceID] = DeviceRecord{
+			ID:   p.deviceID,
+			Name: p.deviceName,
+			IP:   "WebRTC 局域网",
+			TS:   time.Now().Unix(),
+		}
+	}
+	code := strings.ToUpper(p.deviceID[:8])
+	b.mu.Unlock()
+	b.sendJSON(p.ctrl, map[string]any{"type": "auth", "state": "pending", "code": code})
+	b.emitDevices()
+}
+
+func (b *Bridge) isTrusted(devID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.trusted[devID]
+	return ok
+}
+
+func (b *Bridge) handleControlMsg(p *peerConn, dc *webrtc.DataChannel, raw []byte) {
+	var req map[string]any
+	if json.Unmarshal(raw, &req) != nil {
+		return
+	}
+	typ, _ := req["type"].(string)
+	if typ == "ping" {
+		b.sendJSON(dc, map[string]any{"type": "pong"})
+		return
+	}
+	if !b.isTrusted(p.deviceID) {
+		code := strings.ToUpper(p.deviceID[:8])
+		b.sendJSON(dc, map[string]any{"type": "auth", "state": "pending", "code": code})
+		return
+	}
+
+	b.emit("seen", map[string]any{"peer": p.deviceName})
+
+	switch typ {
+	case "clip_list":
+		b.mu.Lock()
+		items := append([]ClipItem(nil), b.clips...)
+		b.mu.Unlock()
+		b.sendJSON(dc, map[string]any{"type": "clip_list", "items": items})
+
+	case "clip_push":
+		kind, _ := req["kind"].(string)
+		if kind == "text" {
+			text, _ := req["text"].(string)
+			text = strings.TrimSpace(text)
+			if text == "" || len(text) > 100_000 {
+				return
+			}
+			item := b.recordClip(ClipItem{Kind: "text", Text: text, TS: time.Now().Unix()})
+			b.emit("clip_push", map[string]any{"kind": "text", "id": item.ID, "text": text})
+			b.sendJSON(dc, map[string]any{"type": "clip_push_ok", "id": item.ID})
+		}
+
+	case "clip_push_image":
+		b64, _ := req["data"].(string)
+		if b64 == "" || len(b64) > maxImageBytes*2 {
+			b.sendJSON(dc, map[string]any{"type": "clip_push_error", "message": "图片过大"})
+			return
+		}
+		data, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil || len(data) < 16 || len(data) > maxImageBytes || !bytes.HasPrefix(data, pngSig) {
+			b.sendJSON(dc, map[string]any{"type": "clip_push_error", "message": "仅支持 PNG 图片"})
+			return
+		}
+		_ = os.MkdirAll(b.clipsDir, 0o700)
+		name := fmt.Sprintf("web-%d-%s.png", time.Now().UnixMilli(), randomHex(4))
+		path := filepath.Join(b.clipsDir, name)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			b.sendJSON(dc, map[string]any{"type": "clip_push_error", "message": "写入失败"})
+			return
+		}
+		item := b.recordClip(ClipItem{Kind: "image", Bytes: len(data), Path: path, TS: time.Now().Unix()})
+		b.emit("clip_push", map[string]any{"kind": "image", "id": item.ID, "path": path, "bytes": len(data)})
+		b.sendJSON(dc, map[string]any{"type": "clip_push_ok", "id": item.ID})
+
+	case "clip_pin":
+		text, _ := req["text"].(string)
+		original, _ := req["original"].(string)
+		if strings.TrimSpace(text) != "" {
+			b.emit("clip_pin", map[string]any{"text": text, "original": original})
+		}
+
+	case "clip_unpin":
+		b.emit("clip_unpin", nil)
+
+	case "clip_preview":
+		reqID := randomHex(16)
+		ch := make(chan map[string]any, 1)
+		b.mu.Lock()
+		b.replies[reqID] = ch
+		b.mu.Unlock()
+		b.emit("capture_clip", map[string]any{"request": reqID, "device": p.deviceID})
+		go func() {
+			defer func() {
+				b.mu.Lock()
+				delete(b.replies, reqID)
+				b.mu.Unlock()
+			}()
+			select {
+			case rep := <-ch:
+				b.sendJSON(dc, map[string]any{
+					"type":     "clip_preview",
+					"snapshot": rep["snapshot"],
+					"kind":     rep["kind"],
+					"preview":  rep["preview"],
+				})
+			case <-time.After(3 * time.Second):
+				b.sendJSON(dc, map[string]any{"type": "clip_preview", "snapshot": "", "kind": "", "preview": ""})
+			}
+		}()
+
+	case "clip_release":
+		if snap, ok := req["snapshot"].(string); ok && hex32Re.MatchString(snap) {
+			b.emit("release_clip", map[string]any{"device": p.deviceID, "snapshot": snap})
+		}
+
+	case "set_translate":
+		enabled, _ := req["enabled"].(bool)
+		b.mu.Lock()
+		b.translateEnabled = enabled
+		b.mu.Unlock()
+		b.emit("set_translate", map[string]any{"enabled": enabled})
+		b.broadcastCtrl(map[string]any{"type": "translate_state", "enabled": enabled})
+
+	case "remote_key":
+		key, _ := req["key"].(string)
+		if key != "undo" && key != "backspace" && key != "return" {
+			return
+		}
+		reqID := randomHex(16)
+		ch := make(chan map[string]any, 1)
+		b.mu.Lock()
+		b.replies[reqID] = ch
+		b.mu.Unlock()
+		b.emit("remote_key", map[string]any{
+			"request":  reqID,
+			"key":      key,
+			"deadline": float64(time.Now().Add(4 * time.Second).UnixNano()) / 1e9,
+		})
+		go func() {
+			defer func() {
+				b.mu.Lock()
+				delete(b.replies, reqID)
+				b.mu.Unlock()
+			}()
+			select {
+			case rep := <-ch:
+				ok, _ := rep["ok"].(bool)
+				msg, _ := rep["message"].(string)
+				b.sendJSON(dc, map[string]any{"type": "key_result", "key": key, "ok": ok, "message": msg})
+			case <-time.After(4 * time.Second):
+				b.sendJSON(dc, map[string]any{"type": "key_result", "key": key, "ok": false, "message": "按键请求超时"})
+			}
+		}()
+	}
+}
+
+func (b *Bridge) attachDictation(p *peerConn, dc *webrtc.DataChannel) {
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if !b.isTrusted(p.deviceID) {
+			b.sendJSON(dc, map[string]any{"type": "finished", "outcome": "failed", "message": "请先在电脑端允许此设备"})
+			return
+		}
+		if msg.IsString {
+			text := string(msg.Data)
+			if text == "hold" {
+				b.mu.Lock()
+				if !b.allowInput {
+					b.mu.Unlock()
+					b.sendJSON(dc, map[string]any{"type": "finished", "outcome": "failed", "message": "请先在电脑端允许语音输入"})
+					return
+				}
+				if b.activeDictPeer != nil && b.activeDictPeer != p {
+					b.mu.Unlock()
+					b.sendJSON(dc, map[string]any{"type": "finished", "outcome": "failed", "message": "电脑正在处理另一台设备"})
+					return
+				}
+				b.generation++
+				gen := b.generation
+				b.activeDictPeer = p
+				b.activeDictGen = gen
+				lbl := b.targetLabel
+				tr := b.translateEnabled
+				b.mu.Unlock()
+
+				p.mu.Lock()
+				p.activeGen = gen
+				p.holding = true
+				p.pcm = p.pcm[:0]
+				p.mu.Unlock()
+
+				b.emit("connected", map[string]any{"session": gen, "mode": "dictation"})
+				b.sendJSON(dc, map[string]any{
+					"type":                    "ready",
+					"supportsReturn":          true,
+					"supportsSnapshot":        true,
+					"supportsClipboard":       true,
+					"supportsClipboardReturn": true,
+					"supportsTranslate":       true,
+					"targetLabel":             lbl,
+					"translateEnabled":        tr,
+					"supportsBatch":           true,
+					"supportsBatchLength":     true,
+				})
+				return
+			}
+			if text == "cancel" {
+				b.finishDictSession(p, false)
+				return
+			}
+			// finish[:return][:clip][:translate][@snapshot]:<bytes>
+			action, sizeStr, hasSep := strings.Cut(text, ":")
+			action, snapshot, hasSnap := strings.Cut(action, "@")
+			ok, pressReturn, attachClip, translate := parseFinish(action)
+			if !ok || (hasSnap && (!attachClip || !hex32Re.MatchString(snapshot))) {
+				b.finishDictSession(p, false)
+				b.sendJSON(dc, map[string]any{"type": "finished", "outcome": "failed", "message": "录音指令无效"})
+				return
+			}
+			p.mu.Lock()
+			if !p.holding || p.activeGen == 0 {
+				p.mu.Unlock()
+				return
+			}
+			gen := p.activeGen
+			pcm := append([]byte(nil), p.pcm...)
+			p.holding = false
+			p.pcm = nil
+			p.mu.Unlock()
+
+			if hasSep && sizeStr != strconv.Itoa(len(pcm)) {
+				b.finishDictSession(p, false)
+				b.sendJSON(dc, map[string]any{"type": "finished", "outcome": "failed", "message": "录音接收不完整，未输入或回车"})
+				return
+			}
+			b.emit("options", map[string]any{
+				"session":         gen,
+				"device":          p.deviceID,
+				"snapshot":        snapshot,
+				"pressReturn":     pressReturn,
+				"attachClipboard": attachClip,
+				"translate":       translate,
+			})
+			go func() {
+				for start := 0; start < len(pcm); start += chunkSize {
+					end := start + chunkSize
+					if end > len(pcm) {
+						end = len(pcm)
+					}
+					b.emit("pcm", map[string]any{
+						"session": gen,
+						"data":    base64.StdEncoding.EncodeToString(pcm[start:end]),
+					})
+				}
+				b.emit("finish", map[string]any{"session": gen})
+			}()
+			return
+		}
+
+		// Binary PCM chunk during hold.
+		part := msg.Data
+		if len(part) == 0 || len(part) > chunkSize || len(part)%2 != 0 {
+			return
+		}
+		p.mu.Lock()
+		if !p.holding || len(p.pcm)+len(part) > maxDictationBytes {
+			p.mu.Unlock()
+			return
+		}
+		p.pcm = append(p.pcm, part...)
+		p.mu.Unlock()
+	})
+}
+
+func (b *Bridge) finishDictSession(p *peerConn, notifyDisconnected bool) {
+	p.mu.Lock()
+	gen := p.activeGen
+	p.holding = false
+	p.pcm = nil
+	p.activeGen = 0
+	p.mu.Unlock()
+	if gen == 0 {
+		return
+	}
+	b.mu.Lock()
+	if b.activeDictPeer == p && b.activeDictGen == gen {
+		b.activeDictPeer = nil
+		b.activeDictGen = 0
+	}
+	b.mu.Unlock()
+	if !notifyDisconnected {
+		b.emit("disconnected", map[string]any{"session": gen})
+	}
+}
+
+func (b *Bridge) recordClip(item ClipItem) ClipItem {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if item.ID == 0 {
+		nowMs := time.Now().UnixMilli()
+		if nowMs <= b.lastClipID {
+			nowMs = b.lastClipID + 1
+		}
+		b.lastClipID = nowMs
+		item.ID = nowMs
+	} else if item.ID > b.lastClipID {
+		b.lastClipID = item.ID
+	}
+	filtered := make([]ClipItem, 0, len(b.clips)+1)
+	filtered = append(filtered, item)
+	for _, old := range b.clips {
+		if old.ID != item.ID && len(filtered) < maxClipItems {
+			filtered = append(filtered, old)
+		}
+	}
+	b.clips = filtered
+	return item
+}
+
+func (b *Bridge) handleStdinLine(line []byte) {
+	var msg map[string]any
+	if json.Unmarshal(line, &msg) != nil {
+		return
+	}
+	typ, _ := msg["type"].(string)
+	switch typ {
+	case "allowInput":
+		enabled, _ := msg["enabled"].(bool)
+		b.mu.Lock()
+		b.allowInput = enabled
+		b.mu.Unlock()
+		b.broadcastCtrl(map[string]any{"type": "allow_input", "enabled": enabled})
+
+	case "target_label":
+		lbl, _ := msg["label"].(string)
+		b.mu.Lock()
+		b.targetLabel = lbl
+		b.mu.Unlock()
+		b.broadcastCtrl(map[string]any{"type": "target_label", "label": lbl})
+
+	case "translate_enabled":
+		enabled, _ := msg["enabled"].(bool)
+		b.mu.Lock()
+		b.translateEnabled = enabled
+		b.mu.Unlock()
+		b.broadcastCtrl(map[string]any{"type": "translate_state", "enabled": enabled})
+
+	case "clip":
+		id := int64(0)
+		if v, ok := msg["id"].(float64); ok {
+			id = int64(v)
+		}
+		kind, _ := msg["kind"].(string)
+		text, _ := msg["text"].(string)
+		orig, _ := msg["original"].(string)
+		tr, _ := msg["translated"].(bool)
+		ts := int64(time.Now().Unix())
+		if v, ok := msg["ts"].(float64); ok {
+			ts = int64(v)
+		}
+		item := b.recordClip(ClipItem{ID: id, Kind: kind, Text: text, Original: orig, Translated: tr, TS: ts})
+		b.broadcastCtrl(map[string]any{"type": "clip_new", "item": item})
+
+	case "clip_update":
+		id := int64(0)
+		if v, ok := msg["id"].(float64); ok {
+			id = int64(v)
+		}
+		text, _ := msg["text"].(string)
+		orig, _ := msg["original"].(string)
+		tr, _ := msg["translated"].(bool)
+		b.mu.Lock()
+		for i := range b.clips {
+			if b.clips[i].ID == id {
+				b.clips[i].Text = text
+				b.clips[i].Original = orig
+				b.clips[i].Translated = tr
+				updated := b.clips[i]
+				b.mu.Unlock()
+				b.broadcastCtrl(map[string]any{"type": "clip_update", "item": updated})
+				return
+			}
+		}
+		b.mu.Unlock()
+
+	case "device":
+		devID, _ := msg["id"].(string)
+		action, _ := msg["action"].(string)
+		if !hex64Re.MatchString(devID) {
+			return
+		}
+		b.mu.Lock()
+		var notifyPeer *peerConn
+		if action == "allow" {
+			rec, ok := b.pending[devID]
+			if !ok {
+				rec = DeviceRecord{ID: devID, Name: "网页端", IP: "WebRTC 局域网", TS: time.Now().Unix()}
+			}
+			delete(b.pending, devID)
+			b.trusted[devID] = rec
+			b.saveTrustedLocked()
+			notifyPeer = b.peers[devID]
+		} else if action == "deny" || action == "revoke" {
+			delete(b.pending, devID)
+			delete(b.trusted, devID)
+			b.saveTrustedLocked()
+			notifyPeer = b.peers[devID]
+		}
+		lbl := b.targetLabel
+		tr := b.translateEnabled
+		allow := b.allowInput
+		items := append([]ClipItem(nil), b.clips...)
+		b.mu.Unlock()
+
+		if notifyPeer != nil {
+			if action == "allow" {
+				b.sendJSON(notifyPeer.ctrl, map[string]any{
+					"type":             "auth",
+					"state":            "trusted",
+					"targetLabel":      lbl,
+					"translateEnabled": tr,
+					"allowInput":       allow,
+				})
+				b.sendJSON(notifyPeer.ctrl, map[string]any{"type": "clip_list", "items": items})
+			} else {
+				b.sendJSON(notifyPeer.ctrl, map[string]any{"type": "auth", "state": "denied"})
+				go b.cleanupPeer(notifyPeer)
+			}
+		}
+		b.emitDevices()
+
+	case "reply":
+		reqID, _ := msg["request"].(string)
+		b.mu.Lock()
+		ch := b.replies[reqID]
+		b.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- msg:
+			default:
+			}
+		}
+
+	case "input", "finished":
+		sess := 0
+		if v, ok := msg["session"].(float64); ok {
+			sess = int(v)
+		}
+		b.mu.Lock()
+		p := b.activeDictPeer
+		gen := b.activeDictGen
+		b.mu.Unlock()
+		if p != nil && (sess == 0 || sess == gen) {
+			b.sendJSON(p.dict, msg)
+			if typ == "finished" {
+				b.finishDictSession(p, false)
+			}
+		}
+	}
+}
+
+func (b *Bridge) signalLoop(stop <-chan struct{}) {
+	client := &http.Client{Timeout: 8 * time.Second}
+	backoff := 2200 * time.Millisecond
+	for {
+		select {
+		case <-stop:
+			b.sendOffline(client)
+			return
+		default:
+		}
+		b.mu.Lock()
+		ans := b.answersQueue
+		b.answersQueue = nil
+		b.mu.Unlock()
+
+		bodyBytes, _ := json.Marshal(map[string]any{
+			"macId":   b.macID,
+			"name":    b.macName,
+			"answers": ans,
+		})
+		req, err := http.NewRequest("POST", strings.TrimRight(b.signalURL, "/")+"/api/rtc/mac/heartbeat", bytes.NewReader(bodyBytes))
+		if err != nil {
+			time.Sleep(backoff)
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			// Put unsent answers back if briefly offline.
+			if len(ans) > 0 {
+				b.mu.Lock()
+				b.answersQueue = append(ans, b.answersQueue...)
+				b.mu.Unlock()
+			}
+			backoff = 5 * time.Second
+			select {
+			case <-stop:
+				return
+			case <-time.After(backoff):
+			}
+			continue
+		}
+		var out struct {
+			OK     bool           `json:"ok"`
+			Offers []pendingOffer `json:"offers"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		backoff = 2200 * time.Millisecond
+		for _, off := range out.Offers {
+			go b.handleOffer(off)
+		}
+		select {
+		case <-stop:
+			b.sendOffline(client)
+			return
+		case <-time.After(backoff):
+		}
+	}
+}
+
+func (b *Bridge) sendOffline(client *http.Client) {
+	body, _ := json.Marshal(map[string]any{"macId": b.macID})
+	req, err := http.NewRequest("POST", strings.TrimRight(b.signalURL, "/")+"/api/rtc/mac/offline", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if resp, err := client.Do(req); err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+}
+
+func main() {
+	home, _ := os.UserHomeDir()
+	defaultDir := filepath.Join(home, "Library/Application Support/SubPulse/Pairing")
+	hostName, _ := os.Hostname()
+	hostName = strings.TrimSuffix(hostName, ".local")
+	if hostName == "" {
+		hostName = "Mac"
+	}
+
+	pairingDir := flag.String("pairing-dir", defaultDir, "Pairing directory")
+	signalURL := flag.String("signal-url", "https://subpulse.geekicool.com", "Signaling origin URL")
+	macName := flag.String("name", hostName, "Display name for this Mac")
+	allowInput := flag.Bool("allow-input", true, "Allow voice input")
+	flag.Parse()
+
+	_ = os.MkdirAll(*pairingDir, 0o700)
+	b := &Bridge{
+		pairingDir: *pairingDir,
+		clipsDir:   filepath.Join(*pairingDir, "clips"),
+		signalURL:  *signalURL,
+		macName:    *macName,
+		allowInput: *allowInput,
+		trusted:    map[string]DeviceRecord{},
+		pending:    map[string]DeviceRecord{},
+		peers:      map[string]*peerConn{},
+		allPeers:   map[*peerConn]struct{}{},
+		replies:    map[string]chan map[string]any{},
+	}
+	b.loadOrCreateMacID()
+	b.loadTrusted()
+	b.emit("listening", map[string]any{"macId": b.macID})
+	b.emitDevices()
+
+	stop := make(chan struct{})
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sig
+		close(stop)
+		os.Exit(0)
+	}()
+
+	go b.signalLoop(stop)
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for scanner.Scan() {
+		b.handleStdinLine(scanner.Bytes())
+	}
+	close(stop)
+	time.Sleep(150 * time.Millisecond)
+}

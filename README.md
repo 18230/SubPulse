@@ -8,7 +8,7 @@
 
 Speech recognition (`Qwen3-ASR`) and translation (`Hy-MT2`) run locally on Apple silicon via MLX. Once models are downloaded, live captions and dictation work completely offline.
 
-[**Download for Mac**](https://subpulse.geekicool.com/download/mac) · [**Download Android APK**](https://subpulse.geekicool.com/download/android) · [**Releases**](https://github.com/18230/SubPulse/releases/latest) · [**Website**](https://subpulse.geekicool.com/) · [**简体中文**](README.zh-CN.md) · [**安装说明**](安装说明.txt)
+[**Download for Mac**](https://subpulse.geekicool.com/download/mac) · [**Download Android APK**](https://subpulse.geekicool.com/download/android) · [**Web Companion**](https://subpulse.geekicool.com/m/) · [**Releases**](https://github.com/18230/SubPulse/releases/latest) · [**Website**](https://subpulse.geekicool.com/) · [**简体中文**](README.zh-CN.md) · [**安装说明**](安装说明.txt)
 
 <br />
 
@@ -72,6 +72,10 @@ Speech recognition (`Qwen3-ASR`) and translation (`Hy-MT2`) run locally on Apple
 1. Install the latest APK and connect both devices to the same Wi-Fi network.
 2. Enable **手机服务 (Phone Service)** on your Mac. The phone discovers your Mac automatically—match the device code and click **允许 (Allow)** on Mac.
 3. Desktop captions stay on your Mac; phone captions stay on your phone. Voice input and clipboard sync work seamlessly across both.
+
+### Web Companion (iPhone / Any Phone Browser)
+
+No App Store install, no certificate, no QR code: open [**subpulse.geekicool.com/m/**](https://subpulse.geekicool.com/m/) on the same Wi-Fi as your Mac for voice input and bidirectional clipboard sync over a direct **LAN-only WebRTC DataChannel** (zero TURN relay—audio and clipboard never pass through public servers). Approve the device once on Mac under **语音与手机** (labeled **网页**).
 
 > For detailed Chinese setup notes and gesture instructions, see [安装说明.txt](安装说明.txt).
 

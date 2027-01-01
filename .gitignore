@@ -8,6 +8,7 @@
 SubPulse.app/
 engine/.venv/
 engine/__pycache__/
+engine/webrtc_bridge/subpulse-webrtc
 **/__pycache__/
 *.pyc
 dist/

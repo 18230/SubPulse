@@ -165,6 +165,14 @@ struct SettingsView: View {
                     ForEach(coordinator.pendingDevices) { device in
                         HStack {
                             Text(verbatim: device.name + " · " + device.ip)
+                            if device.isWeb {
+                                Text("网页")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                            }
                             Text(device.code).monospaced().bold()
                             Spacer()
                             Button("拒绝") { coordinator.decideDevice(device, action: "deny") }
@@ -191,6 +199,9 @@ struct SettingsView: View {
                     Button("刷新") { coordinator.refreshAddresses() }
                 }
                 .disabled(coordinator.mobileMode)
+                LabeledContent("网页版") {
+                    Link("subpulse.geekicool.com/m", destination: URL(string: "https://subpulse.geekicool.com/m/")!)
+                }
                 Toggle("手机服务", isOn: Binding(
                     get: { coordinator.mobileMode },
                     set: { enabled in
@@ -211,6 +222,14 @@ struct SettingsView: View {
                     ForEach(coordinator.trustedDevices) { device in
                         HStack {
                             Text(verbatim: device.name)
+                            if device.isWeb {
+                                Text("网页")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                            }
                             Text(device.code).monospaced().foregroundStyle(.secondary)
                             Spacer()
                             Button("撤销授权", role: .destructive) { coordinator.decideDevice(device, action: "revoke") }
