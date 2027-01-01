@@ -40,7 +40,7 @@ final class OverlayPanelController {
 
     private func setupPanel() {
         let width = CGFloat(max(420, min(1400, settings.overlayWidth)))
-        let height: CGFloat = 48
+        let height: CGFloat = 58
 
         let initialOrigin: NSPoint
         if let sx = settings.overlayOriginX, let sy = settings.overlayOriginY {
@@ -161,7 +161,7 @@ final class OverlayPanelController {
 
     private func resizePanelHeight(to rawHeight: CGFloat) {
         guard let panel else { return }
-        let targetHeight = max(44, min(180, ceil(rawHeight)))
+        let targetHeight = max(58, min(180, ceil(rawHeight)))
         var frame = panel.frame
         guard abs(frame.height - targetHeight) >= 1 else { return }
         // Keep the bottom edge pinned so the bar stays flush above the Dock

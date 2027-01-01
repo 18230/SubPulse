@@ -181,6 +181,9 @@ final class SubtitleCoordinator: ObservableObject {
     private var pendingMobileMTModel: String?
     private var desktopDictating = false
     private var desktopDictationPreparing = false
+    private var desktopPausedForDictation = false
+    private var phonePausedForDictation = false
+    private var desktopAudioStoppedForDictation = false
     private var desktopNoticeTask: Task<Void, Never>?
     @Published private(set) var desktopDictationNotice: String?
     private var anyDictating: Bool { desktopDictating || isDictating }
@@ -365,6 +368,7 @@ final class SubtitleCoordinator: ObservableObject {
     @Published private(set) var pinnedLine: SubtitleEntry?
     private var mobileExpiry: Task<Void, Never>?
     private var mobileLineIsDictation = false
+    @Published private(set) var mobileLineIsImage = false
 
     // Desktop and phone share the overlay bar, while phone audio stays out of Mac history/export.
     var overlayLine: SubtitleEntry? {
@@ -376,6 +380,22 @@ final class SubtitleCoordinator: ObservableObject {
             return mobileLineIsDictation ? mobileLine : nil
         }
         return draftLine ?? finalLine
+    }
+
+    var isLiveOverlayLine: Bool {
+        guard pinnedLine == nil, desktopDictationNotice == nil else { return false }
+        if mobileOnline { return !isDictating && (draftLine != nil || finalLine != nil) }
+        if mobileLine != nil && !isListening { return false }
+        return draftLine != nil || finalLine != nil
+    }
+
+    var previousOverlaySubtitleText: String? {
+        guard isLiveOverlayLine else { return nil }
+        let currentText = (draftLine ?? finalLine)?.translatedText
+        let prevEntry: SubtitleEntry? = (draftLine != nil) ? finalLine : history.dropLast().last
+        guard let prev = prevEntry?.translatedText.trimmingCharacters(in: .whitespacesAndNewlines),
+              !prev.isEmpty, prev != currentText else { return nil }
+        return prev
     }
 
     func setOverlayVisible(_ visible: Bool) {
@@ -398,11 +418,41 @@ final class SubtitleCoordinator: ObservableObject {
         pinnedLine = nil
     }
 
+    var isOverlayImageLine: Bool {
+        pinnedLine == nil && mobileLineIsImage && mobileLine != nil
+    }
+
+    func copyOverlayText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(trimmed, forType: .string)
+        clipboardTracker.markInternalWrite(board.changeCount)
+    }
+
+    private func showClipboardOnOverlay(text: String, original: String = "", isImage: Bool = false) {
+        guard !anyDictating, pinnedLine == nil else { return }
+        mobileExpiry?.cancel()
+        mobileExpiry = nil
+        mobileLineIsDictation = true
+        mobileLineIsImage = isImage
+        let display = isImage ? "图片" : text
+        mobileLine = SubtitleEntry(
+            id: UUID(), timestamp: Date(),
+            startOffsetSec: timelineBase, endOffsetSec: timelineBase,
+            originalText: isImage ? "" : (original.isEmpty ? display : original),
+            translatedText: display,
+            detectedLanguage: "", isFinal: true, latencyMs: 0
+        )
+    }
+
     private func clearMobileLine() {
         mobileExpiry?.cancel()
         mobileExpiry = nil
         mobileLine = nil
         mobileLineIsDictation = false
+        mobileLineIsImage = false
     }
 
     private func publishMobile(_ entry: SubtitleEntry, id: Int, sendToPhone: Bool = true) {
@@ -411,6 +461,7 @@ final class SubtitleCoordinator: ObservableObject {
         mobileExpiry?.cancel()
         mobileExpiry = nil
         mobileLineIsDictation = anyDictating
+        mobileLineIsImage = false
         mobileLine = entry
     }
 
@@ -507,6 +558,18 @@ final class SubtitleCoordinator: ObservableObject {
                     self.mobileSource = source
                     self.pcmChunkCounter = 0
                     self.audioLevel = 0
+                    if self.desktopDictating {
+                        if connected {
+                            self.mobileSeenExpiry?.cancel()
+                            if source != .dictation { self.phonePausedForDictation = true }
+                            self.mobileMessage = source == .dictation ? "电脑正在语音输入" : "已连接 · 电脑语音输入中（已暂停）"
+                        } else {
+                            self.phonePausedForDictation = false
+                            self.mobileMessage = self.mobilePeerIP.isEmpty ? "服务已开启，等待手机" : "手机已连接（\(self.mobilePeerIP)）"
+                            if !self.mobilePeerIP.isEmpty { self.resetMobileSeenExpiry() }
+                        }
+                        return
+                    }
                     if connected {
                         self.mobileSeenExpiry?.cancel()
                         if source == .dictation && self.allowVoiceInput {
@@ -517,22 +580,7 @@ final class SubtitleCoordinator: ObservableObject {
                         if self.isListening {
                             self.resetVoiceInput(clearMobile: true)
                             // Preserve desktop subtitles, context, timeline, and in-flight API calls while phone takes priority.
-                            if self.activeDesktopState == nil {
-                                self.activeDesktopState = DesktopSnapshot(
-                                    queue: self.queue.suspended(),
-                                    segmenter: self.segmenter,
-                                    draftLine: self.draftLine,
-                                    draftID: self.draftID,
-                                    cachedMT: self.cachedMT,
-                                    cachedAPI: self.cachedAPI
-                                )
-                            }
-                            self.stopDetector()
-                            self.switchSpeechQueue(to: SpeechQueue())
-                            self.segmenter = SpeechSegmenter()
-                            self.draftLine = nil
-                            self.draftID = nil
-                            self.isSpeechActive = false
+                            self.snapshotDesktopIfNeeded()
                         } else {
                             self.resetPipeline(clearMobile: true)
                         }
@@ -554,8 +602,12 @@ final class SubtitleCoordinator: ObservableObject {
                         if !self.mobilePeerIP.isEmpty { self.resetMobileSeenExpiry() }
                     }
                     if connected || self.isListening {
-                        self.status = .running
-                        self.startDetector()
+                        if self.isListening && !connected && self.desktopAudioStoppedForDictation {
+                            self.restartDesktopAudioIfNeeded()
+                        } else {
+                            self.status = .running
+                            self.startDetector()
+                        }
                     } else {
                         self.status = .ready(self.currentLoadedModelId.map { self.shortModelName($0) } ?? "就绪")
                     }
@@ -568,14 +620,17 @@ final class SubtitleCoordinator: ObservableObject {
                     _ = self?.clipboardTracker.take(device: device, id: id)
                 }
                 server.onOptions = { [weak self] options in
-                    guard let self, self.isDictating, self.allowVoiceInput, !self.finishingInput else { return }
+                    guard let self, !self.desktopDictating, self.isDictating, self.allowVoiceInput, !self.finishingInput else { return }
                     self.requestReturn = options.pressReturn
                     self.requestClipboard = options.attachClipboard
                     self.requestTranslate = options.translate
                     self.pendingClipboard = options.attachClipboard
                         ? self.clipboardTracker.take(device: options.device, id: options.snapshot) : nil
                 }
-                server.onFinish = { [weak self] in self?.finishVoiceInput() }
+                server.onFinish = { [weak self] in
+                    guard let self, !self.desktopDictating else { return }
+                    self.finishVoiceInput()
+                }
                 server.onAudio = { [weak self] frame in
                     guard let self, self.mobileOnline, !self.finishingInput,
                           !self.isDictating || self.allowVoiceInput else { return }
@@ -620,6 +675,81 @@ final class SubtitleCoordinator: ObservableObject {
         }
     }
 
+    private func snapshotDesktopIfNeeded() {
+        if activeDesktopState == nil {
+            activeDesktopState = DesktopSnapshot(
+                queue: queue.suspended(),
+                segmenter: segmenter,
+                draftLine: draftLine,
+                draftID: draftID,
+                cachedMT: cachedMT,
+                cachedAPI: cachedAPI
+            )
+        }
+        stopDetector()
+        switchSpeechQueue(to: SpeechQueue())
+        segmenter = SpeechSegmenter()
+        draftLine = nil
+        draftID = nil
+        isSpeechActive = false
+    }
+
+    private func restartDesktopAudioIfNeeded() {
+        guard desktopAudioStoppedForDictation, isListening, !mobileOnline, !desktopDictating else { return }
+        desktopAudioStoppedForDictation = false
+        let token = session
+        let source = settings.audioSource
+        Task { @MainActor [weak self] in
+            guard let self, self.session == token, self.isListening, !self.mobileOnline, !self.desktopDictating else { return }
+            do {
+                try await self.audioService.start(source: source)
+                guard self.session == token, self.isListening, !self.mobileOnline, !self.desktopDictating else {
+                    if !self.desktopDictating { self.audioService.stop() }
+                    return
+                }
+                self.status = .running
+                self.startDetector()
+            } catch {
+                guard self.session == token, !self.desktopDictating else { return }
+                self.appendLog("恢复实时监听失败: \(error.localizedDescription)")
+                self.status = .error(error.localizedDescription)
+                self.warningMessage = error.localizedDescription
+                self.isListening = false
+            }
+        }
+    }
+
+    private func resumeAfterDesktopDictation() {
+        let resumePhone = phonePausedForDictation
+        let resumeMac = desktopPausedForDictation
+        phonePausedForDictation = false
+        desktopPausedForDictation = false
+        guard resumePhone || resumeMac else { return }
+        if mobileOnline && !isDictating {
+            stopDetector()
+            switchSpeechQueue(to: SpeechQueue())
+            segmenter = SpeechSegmenter()
+            draftLine = nil
+            draftID = nil
+            isSpeechActive = false
+            status = .running
+            startDetector()
+            return
+        }
+        if isListening && !mobileOnline {
+            resumeDesktop(clearMobile: false)
+            if desktopAudioStoppedForDictation {
+                restartDesktopAudioIfNeeded()
+            } else {
+                status = .running
+                startDetector()
+            }
+        } else if !isListening {
+            activeDesktopState = nil
+            desktopAudioStoppedForDictation = false
+        }
+    }
+
     private func resumeDesktop(clearMobile: Bool) {
         guard let saved = activeDesktopState, isListening else {
             resetPipeline(clearMobile: clearMobile)
@@ -651,6 +781,7 @@ final class SubtitleCoordinator: ObservableObject {
         trustedDevices.removeAll()
         mobileMode = false
         mobileOnline = false
+        phonePausedForDictation = false
         mobilePeerIP = ""
         mobileSource = nil
     }
@@ -748,7 +879,12 @@ final class SubtitleCoordinator: ObservableObject {
     }
 
     func stopListening() {
-        audioService.stop()
+        desktopPausedForDictation = false
+        desktopAudioStoppedForDictation = false
+        activeDesktopState = nil
+        if !desktopDictating {
+            audioService.stop()
+        }
         if !mobileOnline {
             drainDetector()
             if let tail = segmenter.flush() { enqueue(tail) }
@@ -1085,6 +1221,9 @@ final class SubtitleCoordinator: ObservableObject {
     private func resetPipeline(clearMobile: Bool = true) {
         resetVoiceInput(clearMobile: clearMobile)
         activeDesktopState = nil
+        desktopPausedForDictation = false
+        phonePausedForDictation = false
+        desktopAudioStoppedForDictation = false
         seqOwner.removeAll()
         stopDetector()
         session += 1
@@ -1124,7 +1263,7 @@ final class SubtitleCoordinator: ObservableObject {
 
     func startDesktopDictation() {
         guard settings.desktopDictationEnabled, !desktopDictating, !finishingInput,
-              !mobileOnline, !isListening, !starting, !demoRunning, !preparingModels else { return }
+              !isDictating, !starting, !demoRunning, !preparingModels else { return }
         if !missingRequiredModelNames.isEmpty {
             let names = missingRequiredModelNames.joined(separator: "、")
             cacheError = "缺少本地模型（\(names)），请在「模型管理」中手动下载。"
@@ -1158,11 +1297,28 @@ final class SubtitleCoordinator: ObservableObject {
         requestReturn = false
         requestClipboard = false
         requestTranslate = settings.translateVoiceInput
+        if isListening {
+            desktopPausedForDictation = true
+            desktopAudioStoppedForDictation = true
+            audioService.stop()
+            snapshotDesktopIfNeeded()
+        } else if mobileOnline && !isDictating {
+            phonePausedForDictation = true
+            stopDetector()
+            switchSpeechQueue(to: SpeechQueue())
+            segmenter = SpeechSegmenter()
+            draftLine = nil
+            draftID = nil
+            isSpeechActive = false
+        }
         desktopDictating = true
         desktopDictationPreparing = true
         let token = session
         let badge = settings.targetLanguage.shortBadge
-        let activeMsg = requestTranslate ? "正在录音（译→\(badge) · 松开输入 · Esc 取消）" : "正在录音（松开输入 · Esc 取消）"
+        let pausedLive = desktopPausedForDictation || phonePausedForDictation
+        let activeMsg = requestTranslate
+            ? (pausedLive ? "正在录音（已暂停翻译 · 译→\(badge) · 松开输入）" : "正在录音（译→\(badge) · 松开输入 · Esc 取消）")
+            : (pausedLive ? "正在录音（已暂停翻译 · 松开输入 · Esc 取消）" : "正在录音（松开输入 · Esc 取消）")
         if settings.duckVolumeWhileDictating { audioDucker.duck() }
         Task { @MainActor [weak self] in
             guard let self, self.desktopDictating, token == self.session else { return }
@@ -1241,13 +1397,14 @@ final class SubtitleCoordinator: ObservableObject {
         discardStagedInput()
         isSpeechActive = false
         if let notice { setDesktopNotice(notice, autoClearSec: 2.0) }
+        resumeAfterDesktopDictation()
     }
 
     private func handleIncomingPCM(_ frame: AudioFrame, fromPhone: Bool = false) {
         if fromPhone {
-            guard mobileOnline else { return }
+            guard mobileOnline, !desktopDictating else { return }
         } else {
-            guard (isListening || desktopDictating), !mobileOnline else { return }
+            guard (isListening && !mobileOnline && !desktopPausedForDictation) || desktopDictating else { return }
         }
         pcmChunkCounter += 1
         if pcmChunkCounter == 1 { appendLog("已收到首帧音频 PCM (\(frame.samples.count) samples)") }
@@ -1438,11 +1595,14 @@ final class SubtitleCoordinator: ObservableObject {
         if inputOverloaded {
             if desktopDictating {
                 desktopDictating = false
+                desktopDictationPreparing = false
                 setDesktopNotice("语音处理积压，本次未输入，请重试", autoClearSec: 2.6)
+                discardStagedInput()
+                resumeAfterDesktopDictation()
             } else {
                 mobile?.inputStatus("语音处理积压，本次未输入，请重试", outcome: "failed", done: true)
+                discardStagedInput()
             }
-            discardStagedInput()
             return
         }
         if integrity.translationFallback {
@@ -1452,22 +1612,28 @@ final class SubtitleCoordinator: ObservableObject {
             inputResult = message
             if desktopDictating {
                 desktopDictating = false
+                desktopDictationPreparing = false
                 setDesktopNotice(message, autoClearSec: 2.8)
+                discardStagedInput()
+                resumeAfterDesktopDictation()
             } else {
                 mobile?.inputStatus(message, text: stagedOriginal, outcome: "failed", done: true)
+                discardStagedInput()
             }
-            discardStagedInput()
             return
         }
         guard integrity.complete else {
             if desktopDictating {
                 desktopDictating = false
+                desktopDictationPreparing = false
                 setDesktopNotice("语音识别不完整，未输入，请重试", autoClearSec: 2.6)
+                discardStagedInput()
+                resumeAfterDesktopDictation()
             } else {
                 clearMobileLine()
                 mobile?.inputStatus("语音识别不完整，未输入或回车，请重试", outcome: "failed", done: true)
+                discardStagedInput()
             }
-            discardStagedInput()
             return
         }
         // Only a complete, ordinary hold-to-talk request can enter the scorer.
@@ -1540,6 +1706,7 @@ final class SubtitleCoordinator: ObservableObject {
             } else {
                 setDesktopNotice(summary, autoClearSec: 2.0)
             }
+            resumeAfterDesktopDictation()
         } else {
             mobileMessage = summary
             mobile?.inputStatus(summary, text: echoed.isEmpty ? nil : echoed, outcome: dictationSummaryOutcome(), done: true)
@@ -1756,8 +1923,10 @@ final class SubtitleCoordinator: ObservableObject {
                 return
             }
             mobile?.sendClipboardText(text: text)
+            showClipboardOnOverlay(text: text)
             appendLog("剪贴板已同步到手机: kind=text, chars=\(text.count), translated=false")
         case .image(let snapshot, _):
+            showClipboardOnOverlay(text: "", isImage: true)
             Task { @MainActor [weak self] in
                 guard let converted = await Task.detached(priority: .utility, operation: {
                     ClipboardTracker.pngData(from: snapshot)
@@ -1786,12 +1955,14 @@ final class SubtitleCoordinator: ObservableObject {
             return
         }
         let result = voiceInput.insertClipboardText(text)
+        showClipboardOnOverlay(text: text)
         appendLog("已接收手机剪贴板: \(result.rawValue), kind=text, chars=\(text.count), translated=\(skipTranslation)")
     }
 
     private func handlePhoneClipboardImage(url: URL, byteCount: Int) {
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return }
         let result = voiceInput.insertClipboardImage(data)
+        showClipboardOnOverlay(text: "", isImage: true)
         appendLog("已接收手机剪贴板: \(result.rawValue), kind=image, bytes=\(byteCount > 0 ? byteCount : data.count)")
     }
 
@@ -1803,6 +1974,7 @@ final class SubtitleCoordinator: ObservableObject {
         let didTranslate = finalText != original
         if pending.target == .toMac {
             let result = voiceInput.insertClipboardText(finalText)
+            showClipboardOnOverlay(text: finalText, original: didTranslate ? original : "")
             if didTranslate && pending.id > 0 {
                 mobile?.updateClipboardItem(id: pending.id, text: finalText, original: original, translated: true)
             }
@@ -1811,6 +1983,7 @@ final class SubtitleCoordinator: ObservableObject {
         }
         guard mobileMode else { return }
         mobile?.sendClipboardText(text: finalText, original: didTranslate ? original : nil, translated: didTranslate)
+        showClipboardOnOverlay(text: finalText, original: didTranslate ? original : "")
         appendLog("剪贴板已同步到手机: kind=text, chars=\(finalText.count), translated=\(didTranslate)")
     }
 

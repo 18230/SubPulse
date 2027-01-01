@@ -80,6 +80,10 @@ final class SettingsStore: ObservableObject {
         didSet { save(clickThrough, for: .clickThrough) }
     }
 
+    @Published var overlayFont: OverlayFontOption {
+        didSet { save(overlayFont.rawValue, for: .overlayFont) }
+    }
+
     @Published var overlayFontSize: Double {
         didSet { save(overlayFontSize, for: .overlayFontSize) }
     }
@@ -165,7 +169,7 @@ final class SettingsStore: ObservableObject {
         case showOriginalLine, clickThrough
         case allowVoiceInput, lastMobileHost, autoStartMobile, modelDownloadSource
         case desktopDictationEnabled, desktopDictationHotkey, customDesktopHotkey, translateVoiceInput
-        case overlayFontSize, overlayOpacity, overlayWidth
+        case overlayFont, overlayFontSize, overlayOpacity, overlayWidth
         case overlayOriginX, overlayOriginY
     }
 
@@ -200,6 +204,7 @@ final class SettingsStore: ObservableObject {
         self.apiModel = defaults.string(forKey: Key.apiModel.rawValue) ?? "Qwen/Qwen2.5-7B-Instruct"
         self.showOriginalLine = defaults.object(forKey: Key.showOriginalLine.rawValue) as? Bool ?? true
         self.clickThrough = defaults.object(forKey: Key.clickThrough.rawValue) as? Bool ?? false
+        self.overlayFont = OverlayFontOption(rawValue: defaults.string(forKey: Key.overlayFont.rawValue) ?? "") ?? .system
         self.overlayFontSize = defaults.object(forKey: Key.overlayFontSize.rawValue) as? Double ?? 14
         self.overlayOpacity = defaults.object(forKey: Key.overlayOpacity.rawValue) as? Double ?? 0.72
         self.overlayWidth = defaults.object(forKey: Key.overlayWidth.rawValue) as? Double ?? 760

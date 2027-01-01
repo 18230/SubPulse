@@ -551,7 +551,7 @@ public class MainActivity extends Activity {
         header.addView(brand, new LinearLayout.LayoutParams(0, -2, 1f));
 
         TextView badge = new TextView(this);
-        String verLabel = "v0.9.15";
+        String verLabel = "v0.9.16";
         try {
             String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (vn != null && !vn.isEmpty()) verLabel = "v" + vn;

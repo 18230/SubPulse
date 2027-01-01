@@ -468,6 +468,12 @@ struct SettingsView: View {
                     get: { settings.isOverlayVisible }, set: { coordinator.setOverlayVisible($0) }
                 ))
 
+                Picker("字幕字体", selection: $settings.overlayFont) {
+                    ForEach(OverlayFontOption.allCases) { option in
+                        Text(option.displayName).tag(option)
+                    }
+                }
+
                 HStack {
                     Text("中文字号")
                     Slider(value: $settings.overlayFontSize, in: 14...36, step: 1)

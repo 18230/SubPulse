@@ -341,7 +341,7 @@ public class CaptionService extends Service {
                                 inputPhase = "listening";
                             }
                             report(mode == CaptureMode.INPUT ? "本地录音中，松开后发送" : "已连接 · " + pair.host);
-                            if (overlay != null) overlay.show("", "已连接电脑，等待声音", false);
+                            if (overlay != null) overlay.show(0, "", "已连接电脑，等待声音", false);
                         } else if (mode == CaptureMode.INPUT && "finished".equals(type)) {
                             String msg = obj.getString("message");
                             if (request != null && request.enter && !msg.contains("未回车") && !msg.contains("已回车")) {
@@ -369,7 +369,7 @@ public class CaptionService extends Service {
                             if (id < lastID || (id == lastID && finalized)) return;
                             lastID = id;
                             finalized = obj.getBoolean("final");
-                            overlay.show(obj.getString("source"), obj.getString("text"), finalized);
+                            overlay.show(id, obj.getString("source"), obj.getString("text"), finalized);
                         }
                     } catch (Exception ignored) {}
                 });

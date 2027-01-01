@@ -345,6 +345,33 @@ enum LatencyMode: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+enum OverlayFontOption: String, CaseIterable, Identifiable, Codable {
+    case system = "system"
+    case hiragino = "hiragino"
+    case yuanti = "yuanti"
+    case lantinghei = "lantinghei"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .system: return "苹方（系统默认）"
+        case .hiragino: return "冬青黑体"
+        case .yuanti: return "圆体"
+        case .lantinghei: return "兰亭黑"
+        }
+    }
+
+    var postScriptName: String? {
+        switch self {
+        case .system: return nil
+        case .hiragino: return "HiraginoSansGB-W3"
+        case .yuanti: return "STYuanti-SC-Regular"
+        case .lantinghei: return "FZLTZHK--GBK1-0"
+        }
+    }
+}
+
 enum AudioSourceOption: String, CaseIterable, Identifiable, Codable {
     case systemAudio = "system"
     case microphone = "mic"

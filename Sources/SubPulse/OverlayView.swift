@@ -46,9 +46,56 @@ final class DragRegionNSView: NSView {
     }
 }
 
+private extension OverlayFontOption {
+    func swiftUIFont(size: CGFloat, emphasized: Bool) -> Font {
+        if let name = postScriptName, NSFont(name: name, size: size) != nil {
+            return .custom(name, size: size)
+        }
+        return .system(size: size, weight: emphasized ? .medium : .regular)
+    }
+}
+
+private enum OverlayLink {
+    private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    static func extractURL(from text: String) -> URL? {
+        guard let detector else { return nil }
+        let ns = text as NSString
+        let matches = detector.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        for match in matches {
+            guard let url = match.url,
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let host = url.host, !host.isEmpty else { continue }
+            return url
+        }
+        return nil
+    }
+}
+
 @MainActor
 private final class OverlayUIState: ObservableObject {
     @Published var isHovering = false
+    @Published var hoveredButton: String?
+    @Published var justCopied = false
+    @Published var frozenLine: SubtitleEntry?
+    @Published var frozenPreviousText: String?
+    private var resetCopyTask: Task<Void, Never>?
+
+    func flashCopied() {
+        justCopied = true
+        resetCopyTask?.cancel()
+        resetCopyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled else { return }
+            self?.justCopied = false
+        }
+    }
+
+    func clearFreeze() {
+        frozenLine = nil
+        frozenPreviousText = nil
+    }
 }
 
 struct OverlayView: View {
@@ -68,49 +115,185 @@ struct OverlayView: View {
         !settings.clickThrough && uiState.isHovering
     }
 
+    // Narrow symmetrical padding keeps nearly the full bar width usable (~46 Chinese chars/line at 720px).
+    // Hover controls float above the top-right corner with a dark circular backdrop so center text never shifts.
+    private let contentSidePadding: CGFloat = 22
+
+    private func displayLineText(_ text: String, hasURL: Bool) -> String {
+        guard hasURL, text.count > 44 else { return text }
+        return String(text.prefix(43)) + "…"
+    }
+
+    private func overlayIconButton(
+        symbol: String,
+        label: String,
+        tint: Color = Color.white.opacity(0.92),
+        alignTrailing: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 20, height: 20)
+                .background(Color.black.opacity(uiState.hoveredButton == label ? 0.82 : 0.62), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if inside {
+                uiState.hoveredButton = label
+            } else if uiState.hoveredButton == label {
+                uiState.hoveredButton = nil
+            }
+        }
+        .overlay(alignment: alignTrailing ? .topTrailing : .top) {
+            if uiState.hoveredButton == label {
+                Text(label)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.95))
+                    .fixedSize()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.78), in: Capsule())
+                    .offset(y: 22)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .zIndex(uiState.hoveredButton == label ? 10 : 0)
+    }
+
+    private var isFrozen: Bool {
+        uiState.isHovering && !settings.clickThrough && coordinator.isLiveOverlayLine && uiState.frozenLine != nil
+    }
+
+    private var displayedLine: SubtitleEntry? {
+        if isFrozen { return uiState.frozenLine }
+        return coordinator.overlayLine
+    }
+
+    private var displayedPreviousText: String? {
+        if isFrozen { return uiState.frozenPreviousText }
+        return coordinator.previousOverlaySubtitleText
+    }
+
     var body: some View {
         // Keep the overlay bar always visible unless explicitly hidden by the user.
         // Single clean rounded bar; controls fade in INSIDE the top corners on hover
         // without pushing text down or adding any extra floating bar outside.
         VStack(spacing: 2) {
-            if coordinator.desktopDictationNotice == nil, let line = coordinator.overlayLine {
-                VStack(spacing: 2) {
-                    if settings.showOriginalLine, !line.originalText.isEmpty, line.originalText != line.translatedText {
-                        Text(line.originalText)
-                            .font(.system(size: max(11, settings.overlayFontSize * 0.58), weight: .regular))
-                            .italic(!line.isFinal)
-                            .foregroundStyle(!line.isFinal ? Color(white: 0.85) : Color.white)
-                            .lineLimit(1)
-                            .truncationMode(.head)
-                            .multilineTextAlignment(.center)
-                            .shadow(color: .black.opacity(0.95), radius: 2, x: 0, y: 1)
+            if coordinator.desktopDictationNotice == nil, let line = displayedLine {
+                if coordinator.isOverlayImageLine {
+                    HStack(spacing: 6) {
+                        Image(systemName: "photo")
+                            .font(.system(size: settings.overlayFontSize, weight: .medium))
+                            .foregroundStyle(Color(white: 0.90))
+                        Text("图片")
+                            .font(settings.overlayFont.swiftUIFont(size: settings.overlayFontSize, emphasized: true))
+                            .tracking(0.25)
+                            .foregroundStyle(Color.white)
                     }
-
-                    if !line.isFinal {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(Color(red: 0.35, green: 0.85, blue: 1.0))
-                                .frame(width: 5.5, height: 5.5)
-                            Text(line.translatedText)
-                                .font(.system(size: max(14, settings.overlayFontSize * 0.92), weight: .medium))
-                                .italic()
-                                .foregroundStyle(Color(white: 0.92))
+                    .shadow(color: .black.opacity(0.65), radius: 1.2, x: 0, y: 1)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .allowsHitTesting(false)
+                } else {
+                    let linkURL = line.isFinal
+                        ? (OverlayLink.extractURL(from: line.translatedText) ?? OverlayLink.extractURL(from: line.originalText))
+                        : nil
+                    VStack(spacing: 2) {
+                        if let prevText = displayedPreviousText {
+                            Text(prevText)
+                                .font(settings.overlayFont.swiftUIFont(size: max(11, settings.overlayFontSize - 1.5), emphasized: false))
+                                .tracking(0.15)
+                                .foregroundStyle(Color.white.opacity(0.62))
                                 .lineLimit(1)
                                 .truncationMode(.head)
-                                .shadow(color: .black.opacity(0.95), radius: 2.5, x: 0, y: 1)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .shadow(color: .black.opacity(0.55), radius: 1.0, x: 0, y: 1)
+                                .allowsHitTesting(false)
                         }
-                    } else {
-                        Text(line.translatedText)
-                            .font(.system(size: settings.overlayFontSize, weight: .semibold))
-                            .foregroundStyle(Color.white)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.center)
-                            .shadow(color: .black.opacity(0.95), radius: 3, x: 0, y: 1)
+
+                        if settings.showOriginalLine, !line.originalText.isEmpty, line.originalText != line.translatedText {
+                            Text(line.originalText)
+                                .font(settings.overlayFont.swiftUIFont(size: max(11, settings.overlayFontSize * 0.58), emphasized: false))
+                                .italic(!line.isFinal)
+                                .foregroundStyle(!line.isFinal ? Color(white: 0.85) : Color.white)
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .shadow(color: .black.opacity(0.55), radius: 1.0, x: 0, y: 1)
+                                .allowsHitTesting(false)
+                        }
+
+                        if !line.isFinal {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Color(red: 0.35, green: 0.85, blue: 1.0))
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(line.translatedText)
+                                    .font(settings.overlayFont.swiftUIFont(size: max(14, settings.overlayFontSize * 0.92), emphasized: false))
+                                    .tracking(0.2)
+                                    .italic()
+                                    .foregroundStyle(Color(white: 0.92))
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .shadow(color: .black.opacity(0.60), radius: 1.2, x: 0, y: 1)
+                            }
+                            .allowsHitTesting(false)
+                        } else {
+                            HStack(spacing: 6) {
+                                Text(displayLineText(line.translatedText, hasURL: linkURL != nil))
+                                    .font(settings.overlayFont.swiftUIFont(size: settings.overlayFontSize, emphasized: true))
+                                    .tracking(0.25)
+                                    .foregroundStyle(Color.white)
+                                    .lineLimit(linkURL != nil ? 1 : 2)
+                                    .truncationMode(.tail)
+                                    .multilineTextAlignment(.center)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .shadow(color: .black.opacity(0.65), radius: 1.2, x: 0, y: 1)
+                                    .allowsHitTesting(false)
+
+                                if let linkURL, !settings.clickThrough {
+                                    let arrowSize = max(12, settings.overlayFontSize * 0.92)
+                                    Button(action: { NSWorkspace.shared.open(linkURL) }) {
+                                        Image(systemName: "arrow.up.right.square")
+                                            .font(.system(size: arrowSize, weight: .medium))
+                                            .foregroundStyle(Color(red: 0.38, green: 0.90, blue: 0.72))
+                                            .shadow(color: .black.opacity(0.95), radius: 2, x: 0, y: 1)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .onHover { inside in
+                                        if inside {
+                                            uiState.hoveredButton = "打开链接"
+                                        } else if uiState.hoveredButton == "打开链接" {
+                                            uiState.hoveredButton = nil
+                                        }
+                                    }
+                                    .overlay(alignment: .top) {
+                                        if uiState.hoveredButton == "打开链接" {
+                                            Text("打开链接")
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(Color.white.opacity(0.95))
+                                                .fixedSize()
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(Color.black.opacity(0.78), in: Capsule())
+                                                .offset(y: arrowSize + 2)
+                                                .allowsHitTesting(false)
+                                                .transition(.opacity)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                    .padding(.horizontal, contentSidePadding)
+                    .padding(.vertical, 11)
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 8)
-                .allowsHitTesting(false)
             } else {
                 HStack(spacing: 8) {
                     Circle()
@@ -118,10 +301,11 @@ struct OverlayView: View {
                         .frame(width: 7, height: 7)
 
                     Text(placeholderTitle)
-                        .font(.system(size: max(13, settings.overlayFontSize * 0.72), weight: .medium))
+                        .font(settings.overlayFont.swiftUIFont(size: max(13, settings.overlayFontSize * 0.72), emphasized: true))
+                        .tracking(0.2)
                         .foregroundStyle(isMissingModels ? Color(red: 1.0, green: 0.88, blue: 0.35) : Color.white)
                         .lineLimit(1)
-                        .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
+                        .shadow(color: .black.opacity(0.60), radius: 1.2, x: 0, y: 1)
 
                     if isMissingModels && !settings.clickThrough {
                         Button(action: {
@@ -146,7 +330,7 @@ struct OverlayView: View {
                     }
                 }
                 .padding(.horizontal, 18)
-                .padding(.vertical, 9)
+                .padding(.vertical, 11)
                 .allowsHitTesting(isMissingModels && !settings.clickThrough)
             }
 
@@ -157,13 +341,14 @@ struct OverlayView: View {
                     .foregroundStyle(Color(red: 1.0, green: 0.88, blue: 0.35))
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 14)
                     .padding(.bottom, 4)
                     .shadow(color: .black.opacity(0.95), radius: 2, x: 0, y: 1)
                     .allowsHitTesting(false)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 48)
+        .frame(maxWidth: .infinity, minHeight: 58)
         .background(
             ZStack {
                 // Pure rounded background — opacity slider ONLY affects this fill, never the text
@@ -176,62 +361,77 @@ struct OverlayView: View {
                 }
             }
         )
-        .overlay(alignment: .topTrailing) {
-            // Compact icon-only controls inside top-right corner on hover
-            HStack(spacing: 3) {
-                if coordinator.pinnedLine != nil {
-                    Button(action: { coordinator.unpinOverlay() }) {
-                        Image(systemName: "pin.slash")
-                            .font(.system(size: 10, weight: .semibold))
-                            .frame(width: 20, height: 20)
-                            .background(Color.black.opacity(0.45), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("取消置顶内容")
+        .overlay(alignment: .topLeading) {
+            if isFrozen {
+                HStack(spacing: 3) {
+                    Image(systemName: "pause.fill")
+                        .font(.system(size: 8, weight: .bold))
+                    Text("已定格")
+                        .font(.system(size: 9.5, weight: .medium))
                 }
-
-                Button(action: onOpenHistory) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 10, weight: .medium))
-                        .frame(width: 20, height: 20)
-                        .background(Color.black.opacity(0.45), in: Circle())
+                .foregroundStyle(Color.white.opacity(0.92))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.black.opacity(0.62), in: Capsule())
+                .padding(.top, 5)
+                .padding(.leading, 7)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            } else if coordinator.desktopDictationNotice == nil,
+                      coordinator.isListening, coordinator.mobileOnline, !coordinator.isDictating,
+                      displayedLine != nil {
+                HStack(spacing: 3) {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 5, height: 5)
+                    Text("手机实时翻译占用中")
+                        .font(.system(size: 9.5, weight: .medium))
                 }
-                .buttonStyle(.plain)
-                .help("回看历史字幕")
-
-                Button(action: onOpenSettings) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 10, weight: .medium))
-                        .frame(width: 20, height: 20)
-                        .background(Color.black.opacity(0.45), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help("设置")
-
-                Button(action: onToggleLock) {
-                    Image(systemName: "lock.open")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 20, height: 20)
-                        .background(Color.black.opacity(0.45), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help("开启鼠标穿透锁定（可在菜单栏解锁）")
-
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 20, height: 20)
-                        .background(Color.black.opacity(0.45), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help(coordinator.mobileMode ? "隐藏电脑悬浮条，手机服务继续运行" : "停止监听并关闭悬浮条（可在菜单栏重新打开）")
+                .foregroundStyle(Color(red: 1.0, green: 0.90, blue: 0.55))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.black.opacity(0.62), in: Capsule())
+                .padding(.top, 5)
+                .padding(.leading, 7)
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
-            .foregroundStyle(Color.white.opacity(0.92))
+        }
+        .overlay(alignment: .topTrailing) {
+            // Compact icon-only controls with tooltip pill directly beneath the hovered icon.
+            HStack(spacing: 3) {
+                if coordinator.desktopDictationNotice == nil,
+                   !coordinator.isOverlayImageLine,
+                   let line = displayedLine,
+                   !line.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    overlayIconButton(
+                        symbol: uiState.justCopied ? "checkmark" : "doc.on.doc",
+                        label: uiState.justCopied ? "已复制" : "复制",
+                        tint: uiState.justCopied ? Color(red: 0.35, green: 0.92, blue: 0.65) : Color.white.opacity(0.92)
+                    ) {
+                        coordinator.copyOverlayText(line.translatedText)
+                        uiState.flashCopied()
+                        uiState.hoveredButton = "已复制"
+                    }
+                }
+
+                if coordinator.pinnedLine != nil {
+                    overlayIconButton(symbol: "pin.slash", label: "取消置顶") {
+                        coordinator.unpinOverlay()
+                    }
+                }
+
+                overlayIconButton(symbol: "clock.arrow.circlepath", label: "历史", action: onOpenHistory)
+                overlayIconButton(symbol: "slider.horizontal.3", label: "设置", action: onOpenSettings)
+                overlayIconButton(symbol: "lock.open", label: "锁定", action: onToggleLock)
+                overlayIconButton(symbol: "xmark", label: "隐藏", alignTrailing: true, action: onClose)
+            }
             .padding(.top, 5)
             .padding(.trailing, 7)
             .opacity(showTopBar ? 1.0 : 0.0)
             .allowsHitTesting(showTopBar)
             .animation(.easeInOut(duration: 0.14), value: showTopBar)
+            .animation(.easeInOut(duration: 0.10), value: uiState.hoveredButton)
         }
         .clipShape(RoundedRectangle(cornerRadius: pillCornerRadius, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: pillCornerRadius, style: .continuous))
@@ -246,9 +446,28 @@ struct OverlayView: View {
         )
         .onHover { hovering in
             uiState.isHovering = hovering
+            if hovering {
+                if !settings.clickThrough && coordinator.isLiveOverlayLine {
+                    uiState.frozenLine = coordinator.overlayLine
+                    uiState.frozenPreviousText = coordinator.previousOverlaySubtitleText
+                }
+            } else {
+                uiState.hoveredButton = nil
+                uiState.clearFreeze()
+            }
         }
-        .animation(.easeInOut(duration: coordinator.overlayLine?.isFinal == true ? 0.15 : 0.10),
-                   value: coordinator.overlayLine?.id)
+        .onChange(of: coordinator.isLiveOverlayLine) { _, isLive in
+            if !isLive { uiState.clearFreeze() }
+        }
+        .onChange(of: settings.clickThrough) { _, locked in
+            if locked {
+                uiState.isHovering = false
+                uiState.hoveredButton = nil
+                uiState.clearFreeze()
+            }
+        }
+        .animation(.easeInOut(duration: displayedLine?.isFinal == true ? 0.15 : 0.10),
+                   value: displayedLine?.id)
     }
 
     private var isMissingModels: Bool {
@@ -264,6 +483,9 @@ struct OverlayView: View {
         if coordinator.downloadingID != nil || isMissingModels { return .orange }
         if case .error = coordinator.status { return .red }
         if case .loadingModel = coordinator.status { return .orange }
+        if coordinator.isListening && coordinator.mobileOnline && !coordinator.isDictating {
+            return .orange
+        }
         if coordinator.isListening {
             return coordinator.isSpeechActive
                 ? Color(red: 0.24, green: 0.90, blue: 0.56)
@@ -286,6 +508,9 @@ struct OverlayView: View {
         }
         if isMissingModels {
             return "尚未下载本地模型，请先在「模型管理」手动下载"
+        }
+        if coordinator.isListening && coordinator.mobileOnline && !coordinator.isDictating {
+            return "手机实时翻译占用中 · 已暂停电脑监听"
         }
         if coordinator.isListening {
             return coordinator.isSpeechActive ? "正在识别语音…" : "正在监听\(settings.audioSource.displayName)…"
