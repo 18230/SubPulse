@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AVFoundation
 import CoreAudio
 import CryptoKit
 
@@ -221,7 +222,43 @@ struct PipelineTests {
         print("PASS: translation credential migration, failure recovery, update and deletion, keychain=\(live)")
     }
 
+    @MainActor static func testMicrophoneTap() async throws {
+        // Exercise the real tap and converter on a worker, without microphone permission.
+        let service = AudioCaptureService()
+        var received = 0
+        service.onPCMChunk = { frame in
+            MainActor.preconditionIsolated()
+            precondition(frame.rms > 0 && frame.samples.allSatisfy { $0.isFinite })
+            received += frame.samples.count
+        }
+        for pass in 0..<2 {
+            try await Task.detached {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+                let tap = try service.makeMicrophoneTap(inputFormat: format, token: 0)
+                let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 2048)!
+                buffer.frameLength = 2048
+                for i in 0..<2048 { buffer.floatChannelData![0][i] = 0.1 }
+                for n in 0..<12 {
+                    tap(buffer, AVAudioTime(sampleTime: AVAudioFramePosition(n * 2048), atRate: 48_000))
+                }
+            }.value
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            if pass == 0 {
+                precondition((8_000...8_192).contains(received), "microphone resampling failed")
+                service.stop()
+                received = 0
+            } else {
+                precondition(received == 0, "stopped microphone delivered late frames")
+            }
+        }
+        print("PASS: background microphone tap, 48→16 kHz conversion, main actor delivery and stale frame rejection")
+    }
+
     @MainActor static func main() async throws {
+        try await testMicrophoneTap()
         try testTranslationKeyStore()
         let limit = String(repeating: "🙂", count: 16_000)
         precondition(ClipboardText.fits(limit) && !ClipboardText.fits(limit + "字"))

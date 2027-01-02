@@ -22,7 +22,7 @@ final class AudioCaptureService: ObservableObject {
     private var generation = 0
     private var lastMeterUpdate = 0.0
 
-    private static let targetSampleRate: Double = 16000.0
+    nonisolated private static let targetSampleRate: Double = 16000.0
 
     func start(source: AudioSourceOption) async throws {
         stop()
@@ -130,7 +130,22 @@ final class AudioCaptureService: ObservableObject {
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
+        let tap = try makeMicrophoneTap(inputFormat: inputFormat, token: generation)
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat, block: tap)
 
+        engine.prepare()
+        try engine.start()
+        self.audioEngine = engine
+    }
+
+    // AVAudioEngine calls the tap on its own queue. Construct both callbacks
+    // outside MainActor so Swift 6 doesn't assert main-queue isolation on entry.
+    nonisolated func makeMicrophoneTap(inputFormat: AVAudioFormat, token: Int) throws -> AVAudioNodeTapBlock {
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw NSError(domain: "SubPulse.Audio", code: 22, userInfo: [
+                NSLocalizedDescriptionKey: "麦克风不可用，请检查系统输入设备"
+            ])
+        }
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: Self.targetSampleRate,
@@ -147,17 +162,14 @@ final class AudioCaptureService: ObservableObject {
                 NSLocalizedDescriptionKey: "无法创建音频重采样转换器"
             ])
         }
-        let token = generation
-
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
-            let conv = converter
-            let ratio = Self.targetSampleRate / inputFormat.sampleRate
+        let ratio = Self.targetSampleRate / inputFormat.sampleRate
+        return { [weak self] buffer, _ in
             let capacity = AVAudioFrameCount(max(128, Int(ceil(Double(buffer.frameLength) * ratio)) + 32))
             guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
 
             var error: NSError?
             var consumed = false
-            conv.convert(to: outBuffer, error: &error) { _, outStatus in
+            converter.convert(to: outBuffer, error: &error) { _, outStatus in
                 if consumed {
                     outStatus.pointee = .noDataNow
                     return nil
@@ -177,10 +189,6 @@ final class AudioCaptureService: ObservableObject {
                 }
             }
         }
-
-        engine.prepare()
-        try engine.start()
-        self.audioEngine = engine
     }
 
     private func emitSamples(_ frame: AudioFrame) {
@@ -194,12 +202,14 @@ final class AudioCaptureService: ObservableObject {
 }
 
 private final class SystemAudioStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    private let onSamples: ([Float]) -> Void
-    private let onLog: (String) -> Void
-    private let onStopError: (String) -> Void
+    private let onSamples: @Sendable ([Float]) -> Void
+    private let onLog: @Sendable (String) -> Void
+    private let onStopError: @Sendable (String) -> Void
     private var loggedFirstFrame = false
 
-    init(onSamples: @escaping ([Float]) -> Void, onLog: @escaping (String) -> Void, onStopError: @escaping (String) -> Void) {
+    init(onSamples: @escaping @Sendable ([Float]) -> Void,
+         onLog: @escaping @Sendable (String) -> Void,
+         onStopError: @escaping @Sendable (String) -> Void) {
         self.onSamples = onSamples
         self.onLog = onLog
         self.onStopError = onStopError
