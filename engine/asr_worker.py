@@ -457,17 +457,19 @@ def run_server() -> None:
                 source_lang = req.get("source_lang") or ""
                 translated, mt_ms = mt.translate(text, context=ctx, target_lang=target_lang, source_lang=source_lang)
                 emit({"event": "translated", "seq": seq, "text": text, "translated": translated, "mt_elapsed_ms": mt_ms})
-            elif cmd == "transcribe":
-                b64 = req.get("pcm_b64", "")
-                if not b64:
-                    continue
-                pcm = np.frombuffer(base64.b64decode(b64), dtype=np.float32).copy()
-                out = asr.transcribe_pcm(
-                    pcm,
-                    language=req.get("language"),
-                    context=req.get("context", ""),
-                    is_final=bool(req.get("is_final", True)),
-                )
+            elif cmd in ("transcribe", "transcribe_file"):
+                language = req.get("language")
+                context = req.get("context", "")
+                if cmd == "transcribe":
+                    b64 = req.get("pcm_b64", "")
+                    if not b64:
+                        continue
+                    pcm = np.frombuffer(base64.b64decode(b64), dtype=np.float32).copy()
+                    is_final = bool(req.get("is_final", True))
+                    out = asr.transcribe_pcm(pcm, language=language, context=context, is_final=is_final)
+                else:
+                    is_final = True
+                    out = asr.transcribe_file(req.get("path", ""), language=language, context=context)
                 translated = ""
                 mt_ms = 0
                 if req.get("do_translate") and out["text"] and mt.model is not None:
@@ -479,32 +481,7 @@ def run_server() -> None:
                     {
                         "event": "result",
                         "seq": seq,
-                        "is_final": bool(req.get("is_final", True)),
-                        "utterance_id": req.get("utterance_id"),
-                        "translated": translated,
-                        "mt_elapsed_ms": mt_ms,
-                        **out,
-                    }
-                )
-            elif cmd == "transcribe_file":
-                path = req.get("path", "")
-                out = asr.transcribe_file(
-                    path,
-                    language=req.get("language"),
-                    context=req.get("context", ""),
-                )
-                translated = ""
-                mt_ms = 0
-                if req.get("do_translate") and out["text"] and mt.model is not None:
-                    translated, mt_ms = mt.translate(
-                        out["text"],
-                        context=req.get("mt_context", ""),
-                    )
-                emit(
-                    {
-                        "event": "result",
-                        "seq": seq,
-                        "is_final": True,
+                        "is_final": is_final,
                         "utterance_id": req.get("utterance_id"),
                         "translated": translated,
                         "mt_elapsed_ms": mt_ms,

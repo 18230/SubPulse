@@ -728,7 +728,10 @@ async def run(host, reset=False, allow_input_default=False):
                     continue
                 if msg.get("session") == generation and active is not None:
                     try:
-                        await active.send(line.decode().strip())
+                        if msg.get("type") == "busy":
+                            await active.close(4002, "busy")
+                        else:
+                            await active.send(line.decode().strip())
                     except ConnectionClosed:
                         pass
     finally:

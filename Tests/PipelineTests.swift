@@ -193,6 +193,30 @@ struct PipelineTests {
     }
 
     @MainActor static func main() async throws {
+        var decoder = MobileDecoder()
+        var frames: [[Float]] = []
+        let bytes = Data([10, 0, 0, 128])
+        let inputStream = Data("@7:4\n".utf8) + bytes + Data("{\"event\":\"pcm\",\"session\":7,\"data\":\"\(bytes.base64EncodedString())\"}\n".utf8)
+        for byte in inputStream {
+            decoder.append(Data([byte])) { event in
+                precondition(event.fields["session"] as? Int == 7)
+                frames.append(event.audio!.samples)
+            }
+        }
+        precondition(frames == [[10.0 / 32768, -1], [10.0 / 32768, -1]])
+        print("PASS: fragmented binary and legacy PCM with embedded newline")
+        let sessions = MobileBridge()
+        var states: [Bool] = []
+        sessions.onConnection = { states.append($0 != nil) }
+        sessions.simulateConnection(web: true, session: 3, connected: true)
+        sessions.simulateConnection(web: false, session: 3, connected: true)
+        sessions.simulateConnection(web: false, session: 3, connected: false)
+        sessions.simulateConnection(web: true, session: 2, connected: false)
+        precondition(states == [true])
+        sessions.simulateConnection(web: true, session: 3, connected: false)
+        sessions.simulateConnection(web: false, session: 4, connected: true)
+        precondition(states == [true, false, true])
+        print("PASS: conflicting transports and stale disconnects")
         testMobileTranslationPreferences()
         testHeldSpeech()
         testDictationEditing()
@@ -409,6 +433,14 @@ struct PipelineTests {
             preconditionFailure("Expected PNG clipboard to be detected as image")
         }
         precondition(capturedBytes == fakePng.count)
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3200, pixelsHigh: 800,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let large = bitmap.representation(using: .png, properties: [:])!
+        let scaled = ClipboardTracker.pngData(from: .init(items: [[(.png, large)]]))!
+        precondition(scaled.width == 2560 && scaled.height == 640)
+        precondition(ClipboardTracker.pngData(from: .init(items: [[(.png, scaled.data)]]))?.data == scaled.data)
+        print("PASS: downsample large Mac image and preserve small PNG")
         // Rich text carrying both string and TIFF preview -> stays .text.
         let richItem = NSPasteboardItem()
         richItem.setString("rich text", forType: .string)
@@ -664,7 +696,16 @@ struct PipelineTests {
                 precondition(dictated.contains("weather") && dictated.contains("chinese") && !dictated.contains("天气"))
                 precondition(dictated.components(separatedBy: "weather").count == 2)
                 print("PASS: Mac opt-in, dictation only, clipboard, end-of-stream flush")
+                let now = Date()
+                precondition(coordinator.testMaintenance(at: now))
+                precondition(coordinator.testMaintenance(at: now.addingTimeInterval(601)))
                 coordinator.stopMobile()
+                precondition(coordinator.testMaintenance(at: now))
+                precondition(coordinator.testMaintenance(at: now.addingTimeInterval(599)))
+                precondition(coordinator.testMaintenance(at: now.addingTimeInterval(601), resident: true))
+                precondition(coordinator.testMaintenance(at: now.addingTimeInterval(602)))
+                precondition(!coordinator.testMaintenance(at: now.addingTimeInterval(1203)))
+                print("PASS: active mobile service and resident option prevent idle model release")
                 precondition(!settings.isOverlayVisible)
                 return
             }

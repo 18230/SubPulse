@@ -16,8 +16,6 @@ struct ASRTranscriptionOutput: Sendable {
     let language: String
     let elapsedMs: Int
     let audioSec: Double
-    let translated: String
-    let mtElapsedMs: Int
 }
 
 @MainActor
@@ -26,10 +24,10 @@ final class ASRBridge {
     private let writer = DispatchQueue(label: "com.subpulse.engine.writer", qos: .userInitiated)
     private var generation = 0
     private var process: Process?
+    var workerPID: Int32? { process?.isRunning == true ? process?.processIdentifier : nil }
     private var stdinHandle: FileHandle?
     private var stdoutBuffer = Data()
     private var isStarted = false
-    private(set) var loadedModel: String?
     private(set) var loadedMTModel: String?
     private(set) var dictationModel: String?
     private var correction: (id: String, deadline: ContinuousClock.Instant, completion: (String?) -> Void)?
@@ -119,7 +117,6 @@ final class ASRBridge {
             DispatchQueue.main.async { [weak self] in
                 guard self?.generation == token else { return }
                 self?.isStarted = false
-                self?.loadedModel = nil
                 self?.loadedMTModel = nil
                 self?.dictationModel = nil
                 self?.cancelCorrection()
@@ -210,7 +207,7 @@ final class ASRBridge {
         send(payload, pcm: pcm)
     }
 
-    func translate(seq: Int, text: String, context: String, targetLang: String = "简体中文", sourceLang: String = "") {
+    func translate(seq: Int, text: String, context: String, targetLang: String, sourceLang: String) {
         send(["cmd": "translate", "seq": seq, "text": text, "context": context, "target_lang": targetLang, "source_lang": sourceLang])
     }
 
@@ -228,7 +225,6 @@ final class ASRBridge {
         }
         generation += 1
         isStarted = false
-        loadedModel = nil
         loadedMTModel = nil
         process = nil
         stdinHandle = nil
@@ -294,8 +290,6 @@ final class ASRBridge {
             let elapsed = obj["elapsed_sec"] as? Double ?? 0
             if kind == "mt" {
                 loadedMTModel = model
-            } else {
-                loadedModel = model
             }
             onLoaded?(kind, model, elapsed)
         case "dictation_ready":
@@ -318,9 +312,7 @@ final class ASRBridge {
                 text: obj["text"] as? String ?? "",
                 language: obj["language"] as? String ?? "",
                 elapsedMs: obj["elapsed_ms"] as? Int ?? 0,
-                audioSec: obj["audio_sec"] as? Double ?? 0,
-                translated: obj["translated"] as? String ?? "",
-                mtElapsedMs: obj["mt_elapsed_ms"] as? Int ?? 0
+                audioSec: obj["audio_sec"] as? Double ?? 0
             )
             onResult?(out)
         case "error":

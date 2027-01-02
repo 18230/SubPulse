@@ -9,7 +9,6 @@ import Combine
 /// and emits 16kHz mono Float32 PCM chunks.
 @MainActor
 final class AudioCaptureService: ObservableObject {
-    @Published private(set) var isCapturing = false
     @Published private(set) var inputLevel: Float = 0
 
     var onPCMChunk: ((AudioFrame) -> Void)?
@@ -48,7 +47,6 @@ final class AudioCaptureService: ObservableObject {
             engine.stop()
             self.audioEngine = nil
         }
-        isCapturing = false
         inputLevel = 0
     }
 
@@ -105,7 +103,6 @@ final class AudioCaptureService: ObservableObject {
             onStopError: { [weak self] message in
                 Task { @MainActor [weak self] in
                     guard self?.generation == token else { return }
-                    self?.isCapturing = false
                     self?.onError?(message)
                 }
             }
@@ -127,7 +124,6 @@ final class AudioCaptureService: ObservableObject {
             throw CancellationError()
         }
         self.stream = stream
-        self.isCapturing = true
     }
 
     private func startMicrophone() throws {
@@ -185,7 +181,6 @@ final class AudioCaptureService: ObservableObject {
         engine.prepare()
         try engine.start()
         self.audioEngine = engine
-        self.isCapturing = true
     }
 
     private func emitSamples(_ frame: AudioFrame) {

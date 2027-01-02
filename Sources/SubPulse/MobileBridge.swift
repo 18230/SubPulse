@@ -2,12 +2,76 @@ import Foundation
 import AppKit
 import Darwin
 
+// Each pipe owns one serial decoder. Only immutable JSON values cross to the UI.
+struct MobileEvent: @unchecked Sendable {
+    let fields: [String: Any]
+    let audio: AudioFrame?
+}
+
+struct MobileDecoder {
+    private var buffer = Data()
+
+    mutating func append(_ chunk: Data, deliver: (MobileEvent) -> Void) {
+        buffer.append(chunk)
+        while let end = buffer.firstIndex(of: 10) {
+            let line = buffer.prefix(upTo: end)
+            var fields: [String: Any]
+            var pcm: Data?
+            if line.first == 64 {
+                let parts = String(decoding: line.dropFirst(), as: UTF8.self).split(separator: ":")
+                guard parts.count == 2, let gen = Int(parts[0]), let count = Int(parts[1]),
+                      (1...32000).contains(count), count.isMultiple(of: 2) else {
+                    buffer.removeSubrange(...end)
+                    continue
+                }
+                guard buffer.endIndex > end + count else { return }
+                pcm = buffer[(end + 1)...(end + count)]
+                buffer.removeSubrange(...(end + count))
+                fields = ["event": "pcm", "session": gen]
+            } else {
+                buffer.removeSubrange(...end)
+                guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
+                fields = obj
+                if obj["event"] as? String == "pcm", let data = fields.removeValue(forKey: "data") as? String {
+                    pcm = Data(base64Encoded: data)
+                }
+            }
+            var audio: AudioFrame?
+            if let pcm, (1...32000).contains(pcm.count), pcm.count.isMultiple(of: 2) {
+                audio = AudioFrame(pcm.withUnsafeBytes { raw in
+                    stride(from: 0, to: raw.count, by: 2).map {
+                        Float(raw.loadUnaligned(fromByteOffset: $0, as: Int16.self)) / 32768
+                    }
+                })
+            }
+            deliver(MobileEvent(fields: fields, audio: audio))
+        }
+    }
+}
+
+private final class MobilePipe: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.subpulse.mobile.decode", qos: .userInitiated)
+    private var decoder = MobileDecoder()
+    func receive(_ data: Data, deliver: @escaping @MainActor @Sendable (MobileEvent) -> Void) {
+        queue.async {
+            self.decoder.append(data) { event in DispatchQueue.main.async { deliver(event) } }
+        }
+    }
+}
+
 @MainActor
 final class MobileBridge {
     private var process: Process?
-    private var pending = Data()
+    private var runID = UUID()
+    private var lanRetries = 0
+    private(set) var lanReady = false
+    var onRecovering: ((Int) -> Void)?
+    private var webRetry = 1
+    private var inputEnabled = true
+    private var targetLabel = ""
+    private var translationEnabled = false
+    private(set) var webReady = false
     private var webrtcProcess: Process?
-    private var webrtcPending = Data()
     private var webrtcInput: FileHandle?
     private let webrtcWriter = DispatchQueue(label: "com.subpulse.mobile.webrtc.send")
     private enum Transport { case none, lan, web }
@@ -18,7 +82,6 @@ final class MobileBridge {
     private var lanTrusted: [Device] = []
     private var webPending: [Device] = []
     private var webTrusted: [Device] = []
-    private var webDeviceIDs: Set<String> = []
     private let clipsDirectory: URL = {
         #if PIPELINE_TESTS
         if let root = ProcessInfo.processInfo.environment["SUBPULSE_PAIRING_DIR"] {
@@ -28,6 +91,9 @@ final class MobileBridge {
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/SubPulse/Pairing/clips")
     }()
+    private var webClipsDirectory: URL {
+        clipsDirectory.deletingLastPathComponent().appendingPathComponent("web-clips")
+    }
     private let writer = DispatchQueue(label: "com.subpulse.mobile.send")
     private var input: FileHandle?
     struct Device: Identifiable, Equatable {
@@ -37,7 +103,7 @@ final class MobileBridge {
         let isWeb: Bool
         var code: String { id.prefix(8).uppercased() }
 
-        init?(_ data: [String: Any], isWeb: Bool = false) {
+        init?(_ data: [String: Any], isWeb: Bool) {
             guard let id = data["id"] as? String, id.count == 64,
                   let name = data["name"] as? String, let ip = data["ip"] as? String else { return nil }
             self.id = id
@@ -47,12 +113,13 @@ final class MobileBridge {
         }
     }
 
+    var canAcceptAudio: () -> Bool = { true }
     var onReady: (() -> Void)?
     var onDevices: (([Device], [Device]) -> Void)?
 
     func decide(_ device: Device, action: String) {
         let payload: [String: Any] = ["type": "device", "id": device.id, "action": action]
-        if webDeviceIDs.contains(device.id) {
+        if device.isWeb {
             writeWebRTC(payload)
         } else {
             write(payload)
@@ -75,8 +142,9 @@ final class MobileBridge {
     var onCapture: ((String, String) -> ClipboardTracker.Item?)?
     var onRelease: ((String, String) -> Void)?
     var onAudio: ((AudioFrame) -> Void)?
-    var onClipPushText: ((Int64, String) -> Void)?
-    var onClipPushImage: ((URL, Int) -> Void)?
+    typealias Receipt = (VoiceInput.Result, String?) -> Void
+    var onClipPushText: ((Int64, String, Receipt?) -> Void)?
+    var onClipPushImage: ((URL, Int) -> VoiceInput.Result)?
     var onClipDeliverText: ((String, Bool) -> Void)?
     var onClipPin: ((String, String) -> Void)?
     var onClipUnpin: (() -> Void)?
@@ -105,6 +173,15 @@ final class MobileBridge {
     }
 
     func start(settings: SettingsStore, host: String, reset: Bool, allowInput: Bool = true) throws {
+        runID = UUID()
+        lanRetries = 0
+        inputEnabled = allowInput
+        try launchLAN(settings: settings, host: host, reset: reset)
+        startWebRTCIfAvailable(settings: settings, allowInput: allowInput)
+    }
+
+    private func launchLAN(settings: SettingsStore, host: String, reset: Bool) throws {
+        let allowInput = inputEnabled
         let child = Process()
         child.executableURL = settings.pythonExecutableURL
         let script = settings.workerScriptURL.deletingLastPathComponent().appendingPathComponent("mobile_server.py")
@@ -115,19 +192,47 @@ final class MobileBridge {
         child.standardError = FileHandle.nullDevice
         input = inbox.fileHandleForWriting
         process = child
-        out.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        let decoder = MobilePipe()
+        out.fileHandleForReading.readabilityHandler = { [weak self, weak child] handle in
+            guard let child else { handle.readabilityHandler = nil; return }
             let chunk = handle.availableData
             if chunk.isEmpty { handle.readabilityHandler = nil; return }
-            DispatchQueue.main.async { self?.read(chunk, from: .lan) }
+            decoder.receive(chunk) { [weak self] event in
+                guard let self, self.process === child else { return }
+                self.receive(event, from: .lan)
+            }
         }
-        child.terminationHandler = { [weak self] _ in
+        child.terminationHandler = { [weak self] child in
             DispatchQueue.main.async {
-                guard let self, self.process != nil else { return }
-                self.onFailure?("手机服务已退出，请检查网络与端口后重试。")
+                guard let self, self.process === child else { return }
+                self.recoverLAN(settings: settings, host: host)
             }
         }
         try child.run()
-        startWebRTCIfAvailable(settings: settings, allowInput: allowInput)
+    }
+
+    private func recoverLAN(settings: SettingsStore, host: String) {
+        process = nil
+        input = nil
+        lanReady = false
+        if activeTransport == .lan {
+            connection = 0
+            activeTransport = .none
+            onConnection?(nil)
+        }
+        let id = runID
+        guard lanRetries < 6 else {
+            onFailure?("手机服务多次重启失败，请检查网络与端口")
+            return
+        }
+        let delay = min(30, 1 << lanRetries)
+        lanRetries += 1
+        onRecovering?(delay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self] in
+            guard let self, self.runID == id, self.process == nil else { return }
+            do { try self.launchLAN(settings: settings, host: host, reset: false) }
+            catch { self.recoverLAN(settings: settings, host: host) }
+        }
     }
 
     private func startWebRTCIfAvailable(settings: SettingsStore, allowInput: Bool) {
@@ -140,6 +245,9 @@ final class MobileBridge {
         child.executableURL = binary
         let hostName = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = (hostName?.isEmpty == false ? hostName! : "Mac")
+        var environment = ProcessInfo.processInfo.environment
+        environment["SUBPULSE_BINARY_PCM"] = "1"
+        child.environment = environment
         child.arguments = [
             "-name", name,
             "-allow-input=\(allowInput ? "true" : "false")",
@@ -150,159 +258,199 @@ final class MobileBridge {
         child.standardError = FileHandle.nullDevice
         webrtcInput = inbox.fileHandleForWriting
         webrtcProcess = child
-        out.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        let decoder = MobilePipe()
+        out.fileHandleForReading.readabilityHandler = { [weak self, weak child] handle in
+            guard let child else { handle.readabilityHandler = nil; return }
             let chunk = handle.availableData
             if chunk.isEmpty { handle.readabilityHandler = nil; return }
-            DispatchQueue.main.async { self?.read(chunk, from: .web) }
-        }
-        child.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if self.activeTransport == .web {
-                    self.activeTransport = .none
-                    self.connection = 0
-                    self.onConnection?(nil)
-                }
-                self.webrtcProcess = nil
-                self.webrtcInput = nil
+            decoder.receive(chunk) { [weak self] event in
+                guard let self, self.webrtcProcess === child else { return }
+                self.receive(event, from: .web)
             }
         }
-        try? child.run()
+        child.terminationHandler = { [weak self] exited in
+            DispatchQueue.main.async { self?.restartWeb(exited, settings: settings) }
+        }
+        do { try child.run() } catch { restartWeb(child, settings: settings) }
     }
 
-    private func read(_ data: Data, from transport: Transport) {
-        if transport == .lan {
-            guard process != nil else { return }
-            pending.append(data)
-            drainLines(&pending, from: transport)
-        } else {
-            guard webrtcProcess != nil else { return }
-            webrtcPending.append(data)
-            drainLines(&webrtcPending, from: transport)
+    private func restartWeb(_ exited: Process, settings: SettingsStore) {
+        guard webrtcProcess === exited else { return }
+        let id = runID
+        webReady = false
+        webrtcProcess = nil
+        webrtcInput = nil
+        if activeTransport == .web {
+            activeTransport = .none
+            connection = 0
+            onConnection?(nil)
+        }
+        let delay = webRetry
+        webRetry = min(30, delay * 2)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self] in
+            guard let self, self.runID == id, self.webrtcProcess == nil else { return }
+            self.startWebRTCIfAvailable(settings: settings, allowInput: self.inputEnabled)
         }
     }
 
-    private func drainLines(_ buffer: inout Data, from transport: Transport) {
-        while let end = buffer.firstIndex(of: 10) {
-            let line = buffer.prefix(upTo: end)
-            buffer.removeSubrange(...end)
-            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let kind = obj["event"] as? String else { continue }
-            switch kind {
-            case "listening":
-                if transport == .lan { onReady?() }
-            case "devices":
-                let requests = (obj["pending"] as? [[String: Any]] ?? []).compactMap { Device($0, isWeb: transport == .web) }
-                let trusted = (obj["trusted"] as? [[String: Any]] ?? []).compactMap { Device($0, isWeb: transport == .web) }
-                if transport == .web {
-                    webPending = requests
-                    webTrusted = trusted
-                    webDeviceIDs = Set((requests + trusted).map(\.id))
-                } else {
-                    lanPending = requests
-                    lanTrusted = trusted
+    #if PIPELINE_TESTS
+    func simulateConnection(web: Bool, session: Int, connected: Bool) {
+        let fields: [String: Any] = ["event": connected ? "connected" : "disconnected",
+                                     "session": session, "mode": "dictation"]
+        receive(MobileEvent(fields: fields, audio: nil), from: web ? .web : .lan)
+    }
+    #endif
+
+    private func receive(_ event: MobileEvent, from transport: Transport) {
+        let obj = event.fields
+        guard let kind = obj["event"] as? String else { return }
+        switch kind {
+        case "listening":
+            if transport == .lan {
+                lanReady = true
+                let started = process
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                    if self?.process === started { self?.lanRetries = 0 }
                 }
-                emitMergedDevices()
-            case "seen":
-                onSeen?(obj["peer"] as? String ?? "")
-            case "connected":
-                guard connection == 0 || activeTransport == transport else { continue }
-                connection = obj["session"] as? Int ?? 0
-                activeTransport = transport
-                onConnection?(Mode(rawValue: obj["mode"] as? String ?? "system"))
-            case "options":
-                guard activeTransport == transport, connection != 0, obj["session"] as? Int == connection else { continue }
-                onOptions?(InputOptions(
-                    pressReturn: obj["pressReturn"] as? Bool ?? false,
-                    attachClipboard: obj["attachClipboard"] as? Bool ?? false,
-                    translate: obj["translate"] as? Bool ?? false,
-                    device: obj["device"] as? String ?? "",
-                    snapshot: obj["snapshot"] as? String ?? ""
-                ))
-            case "finish":
-                if activeTransport == transport, connection != 0, obj["session"] as? Int == connection { onFinish?() }
-            case "capture_clip":
-                guard let request = obj["request"] as? String, let device = obj["device"] as? String else { continue }
-                let item = onCapture?(device, request)
-                let meta = ClipboardTracker.previewPayload(for: item)
-                let reply: [String: Any] = ["type": "reply", "request": request, "snapshot": item == nil ? "" : request,
-                                            "kind": meta.kind, "preview": meta.preview]
-                if transport == .web { writeWebRTC(reply) } else { write(reply) }
-            case "release_clip":
-                if let device = obj["device"] as? String, let id = obj["snapshot"] as? String {
-                    onRelease?(device, id)
-                }
-            case "disconnected":
-                guard activeTransport == transport else { continue }
-                connection = 0
-                activeTransport = .none
-                onConnection?(nil)
-            case "pcm":
-                guard activeTransport == transport, connection != 0, obj["session"] as? Int == connection,
-                      let b64 = obj["data"] as? String, let bytes = Data(base64Encoded: b64),
-                      !bytes.isEmpty, bytes.count <= 32000, bytes.count.isMultiple(of: 2) else { continue }
-                let samples = bytes.withUnsafeBytes { ptr in
-                    ptr.bindMemory(to: Int16.self).map { Float($0) / 32768 }
-                }
-                onAudio?(AudioFrame(samples))
-            case "clip_push":
-                let kind = obj["kind"] as? String ?? ""
-                if kind == "text", let text = obj["text"] as? String, !text.isEmpty {
-                    let cid = (obj["id"] as? NSNumber)?.int64Value ?? 0
-                    onClipPushText?(cid, text)
-                } else if kind == "image", let path = obj["path"] as? String {
-                    let fileURL = URL(fileURLWithPath: path).standardizedFileURL
-                    let allowedDir = clipsDirectory.standardizedFileURL.path
-                    if fileURL.deletingLastPathComponent().path == allowedDir,
-                       fileURL.pathExtension.lowercased() == "png" {
-                        onClipPushImage?(fileURL, obj["bytes"] as? Int ?? 0)
-                    }
-                }
-            case "set_translate":
-                if let enabled = obj["enabled"] as? Bool {
-                    onTranslateToggle?(enabled)
-                }
-            case "clip_deliver":
-                let kind = obj["kind"] as? String ?? ""
-                if kind == "text", let text = obj["text"] as? String, !text.isEmpty {
-                    onClipDeliverText?(text, obj["translated"] as? Bool ?? false)
-                } else if kind == "image", let path = obj["path"] as? String {
-                    let fileURL = URL(fileURLWithPath: path).standardizedFileURL
-                    let allowedDir = clipsDirectory.standardizedFileURL.path
-                    if fileURL.deletingLastPathComponent().path == allowedDir,
-                       fileURL.pathExtension.lowercased() == "png" {
-                        onClipPushImage?(fileURL, obj["bytes"] as? Int ?? 0)
-                    }
-                }
-            case "clip_pin":
-                if let text = obj["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    onClipPin?(text, obj["original"] as? String ?? "")
-                }
-            case "clip_unpin":
-                onClipUnpin?()
-            case "remote_key":
-                guard let key = obj["key"] as? String, let request = obj["request"] as? String else { continue }
-                var error: String? = "按键请求已过期"
-                if let deadline = obj["deadline"] as? Double, deadline > Date().timeIntervalSince1970, let onRemoteKey {
-                    error = onRemoteKey(key)
-                }
-                let reply: [String: Any] = ["type": "reply", "request": request, "ok": error == nil, "message": error ?? ""]
-                if transport == .web { writeWebRTC(reply) } else { write(reply) }
-            case "error":
-                if transport == .lan { onFailure?(obj["message"] as? String ?? "手机服务异常") }
-            default: break
+                onReady?()
             }
+            else {
+                webReady = true
+                sendTargetLabel(targetLabel)
+                sendTranslateEnabled(translationEnabled)
+                let child = webrtcProcess
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                    if self?.webrtcProcess === child { self?.webRetry = 1 }
+                }
+            }
+        case "devices":
+            let requests = (obj["pending"] as? [[String: Any]] ?? []).compactMap { Device($0, isWeb: transport == .web) }
+            let trusted = (obj["trusted"] as? [[String: Any]] ?? []).compactMap { Device($0, isWeb: transport == .web) }
+            if transport == .web {
+                webPending = requests
+                webTrusted = trusted
+            } else {
+                lanPending = requests
+                lanTrusted = trusted
+            }
+            emitMergedDevices()
+        case "seen":
+            onSeen?(obj["peer"] as? String ?? "")
+        case "connected":
+            guard let incoming = obj["session"] as? Int, incoming > 0 else { return }
+            guard connection == 0, canAcceptAudio() else {
+                let busy: [String: Any] = ["type": transport == .web ? "finished" : "busy", "outcome": "failed",
+                    "session": incoming, "message": "电脑正在处理其他录音，请稍后重试"]
+                if transport == .web { writeWebRTC(busy) } else { write(busy) }
+                return
+            }
+            connection = incoming
+            activeTransport = transport
+            onConnection?(Mode(rawValue: obj["mode"] as? String ?? "system"))
+        case "options":
+            guard activeTransport == transport, connection != 0, obj["session"] as? Int == connection else { return }
+            onOptions?(InputOptions(
+                pressReturn: obj["pressReturn"] as? Bool ?? false,
+                attachClipboard: obj["attachClipboard"] as? Bool ?? false,
+                translate: obj["translate"] as? Bool ?? false,
+                device: obj["device"] as? String ?? "",
+                snapshot: obj["snapshot"] as? String ?? ""
+            ))
+        case "finish":
+            if activeTransport == transport, connection != 0, obj["session"] as? Int == connection { onFinish?() }
+        case "capture_clip":
+            guard let request = obj["request"] as? String, let device = obj["device"] as? String else { return }
+            let item = onCapture?(device, request)
+            let meta = ClipboardTracker.previewPayload(for: item)
+            let reply: [String: Any] = ["type": "reply", "request": request, "snapshot": item == nil ? "" : request,
+                                        "kind": meta.kind, "preview": meta.preview]
+            if transport == .web { writeWebRTC(reply) } else { write(reply) }
+        case "release_clip":
+            if let device = obj["device"] as? String, let id = obj["snapshot"] as? String {
+                onRelease?(device, id)
+            }
+        case "disconnected":
+            guard activeTransport == transport, obj["session"] as? Int == connection else { return }
+            connection = 0
+            activeTransport = .none
+            onConnection?(nil)
+        case "pcm":
+            guard activeTransport == transport, connection != 0, obj["session"] as? Int == connection,
+                  let frame = event.audio else { return }
+            onAudio?(frame)
+        case "clip_push":
+            let kind = obj["kind"] as? String ?? ""
+            var receipt: Receipt?
+            if transport == .web, let request = obj["request"] as? String {
+                let sender = webrtcProcess
+                receipt = { [weak self] result, translated in
+                    guard let self, self.webrtcProcess === sender else { return }
+                    var reply: [String: Any] = ["type": "reply", "request": request,
+                        "ok": result == .inserted || result == .copied, "message": result.rawValue]
+                    reply["translatedText"] = translated
+                    self.writeWebRTC(reply)
+                }
+            }
+            if kind == "text", let text = obj["text"] as? String, !text.isEmpty, let onClipPushText {
+                let cid = (obj["id"] as? NSNumber)?.int64Value ?? 0
+                onClipPushText(cid, text, receipt)
+            } else if kind == "image", let path = obj["path"] as? String {
+                let fileURL = URL(fileURLWithPath: path).standardizedFileURL
+                let folder = transport == .web ? webClipsDirectory : clipsDirectory
+                guard fileURL.deletingLastPathComponent().path == folder.standardizedFileURL.path,
+                      fileURL.pathExtension.lowercased() == "png" else { receipt?(.failed, nil); return }
+                let result = onClipPushImage?(fileURL, obj["bytes"] as? Int ?? 0) ?? .failed
+                receipt?(result, nil)
+            } else { receipt?(.failed, nil) }
+        case "set_translate":
+            if let enabled = obj["enabled"] as? Bool {
+                onTranslateToggle?(enabled)
+            }
+        case "clip_deliver":
+            let kind = obj["kind"] as? String ?? ""
+            if kind == "text", let text = obj["text"] as? String, !text.isEmpty {
+                onClipDeliverText?(text, obj["translated"] as? Bool ?? false)
+            } else if kind == "image", let path = obj["path"] as? String {
+                let fileURL = URL(fileURLWithPath: path).standardizedFileURL
+                let allowedDir = clipsDirectory.standardizedFileURL.path
+                if fileURL.deletingLastPathComponent().path == allowedDir,
+                   fileURL.pathExtension.lowercased() == "png" {
+                    _ = onClipPushImage?(fileURL, obj["bytes"] as? Int ?? 0)
+                }
+            }
+        case "clip_pin":
+            if let text = obj["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                onClipPin?(text, obj["original"] as? String ?? "")
+            }
+        case "clip_unpin":
+            onClipUnpin?()
+        case "remote_key":
+            guard let key = obj["key"] as? String, let request = obj["request"] as? String else { return }
+            var error: String? = "按键请求已过期"
+            if let deadline = obj["deadline"] as? Double, deadline > Date().timeIntervalSince1970, let onRemoteKey {
+                error = onRemoteKey(key)
+            }
+            let reply: [String: Any] = ["type": "reply", "request": request, "ok": error == nil, "message": error ?? ""]
+            if transport == .web { writeWebRTC(reply) } else { write(reply) }
+        case "error":
+            // Python reports fatal errors just before exit. Once listening, let
+            // the termination handler recover without stopping the web bridge.
+            if transport == .lan && !lanReady && lanRetries == 0 {
+                onFailure?(obj["message"] as? String ?? "手机服务异常")
+            }
+        default: break
         }
     }
 
     func send(_ entry: SubtitleEntry, id: Int) {
-        guard connection > 0 else { return }
+        guard connection > 0, activeTransport == .lan else { return }
         let event: [String: Any] = ["type":"caption","session":connection,"id":id,
                                     "final":entry.isFinal,"source":entry.originalText,"text":entry.translatedText]
         write(event)
     }
 
     func allowInput(_ enabled: Bool) {
+        inputEnabled = enabled
         let payload: [String: Any] = ["type": "allowInput", "enabled": enabled]
         write(payload)
         writeWebRTC(payload)
@@ -327,7 +475,7 @@ final class MobileBridge {
     }
 
     func sendClipboardText(text: String, original: String? = nil, translated: Bool = false) {
-        guard process != nil else { return }
+        guard process != nil || webrtcProcess != nil else { return }
         let id = nextClipID()
         let safeText = text.count > 16_000 ? String(text.prefix(16_000)) + "…" : text
         var payload: [String: Any] = [
@@ -343,14 +491,16 @@ final class MobileBridge {
     }
 
     func sendTargetLabel(_ label: String) {
-        guard process != nil else { return }
+        targetLabel = label
+        guard process != nil || webrtcProcess != nil else { return }
         let payload: [String: Any] = ["type": "target_label", "label": label]
         write(payload)
         writeWebRTC(payload)
     }
 
     func sendTranslateEnabled(_ enabled: Bool) {
-        guard process != nil else { return }
+        translationEnabled = enabled
+        guard process != nil || webrtcProcess != nil else { return }
         let payload: [String: Any] = ["type": "translate_enabled", "enabled": enabled]
         write(payload)
         writeWebRTC(payload)
@@ -372,34 +522,25 @@ final class MobileBridge {
     }
 
     func sendClipboardImage(pngData: Data, width: Int, height: Int) {
-        guard let input, process != nil, !pngData.isEmpty, pngData.count <= 10 * 1024 * 1024 else { return }
+        guard !pngData.isEmpty, pngData.count <= 10 * 1024 * 1024 else { return }
         let id = nextClipID()
-        let dir = clipsDirectory
-        let fileURL = dir.appendingPathComponent("\(id).png")
         let ts = Int(Date().timeIntervalSince1970)
-        let webHandle = webrtcInput
-        let webQ = webrtcWriter
-        writer.async {
-            do {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                try pngData.write(to: fileURL, options: .atomic)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-                let payload: [String: Any] = [
-                    "type": "clip", "id": id, "kind": "image",
-                    "path": fileURL.path, "mime": "image/png",
-                    "bytes": pngData.count, "width": width, "height": height, "ts": ts
-                ]
-                let data = try JSONSerialization.data(withJSONObject: payload)
-                try input.write(contentsOf: data + Data([10]))
-                if let webHandle,
-                   let webData = try? JSONSerialization.data(withJSONObject: [
-                       "type": "clip", "id": id, "kind": "image",
-                       "bytes": pngData.count, "ts": ts
-                   ]) {
-                    webQ.async { try? webHandle.write(contentsOf: webData + Data([10])) }
-                }
-            } catch {
-                try? FileManager.default.removeItem(at: fileURL)
+        // Separate lifetimes: the Android service removes files when its history rolls over.
+        for (dir, handle, queue) in [(clipsDirectory, input, writer), (webClipsDirectory, webrtcInput, webrtcWriter)] {
+            guard let handle else { continue }
+            let fileURL = dir.appendingPathComponent("\(id).png")
+            queue.async {
+                do {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                    try pngData.write(to: fileURL, options: .atomic)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+                    let payload: [String: Any] = [
+                        "type": "clip", "id": id, "kind": "image",
+                        "path": fileURL.path, "mime": "image/png",
+                        "bytes": pngData.count, "width": width, "height": height, "ts": ts
+                    ]
+                    try handle.write(contentsOf: JSONSerialization.data(withJSONObject: payload) + Data([10]))
+                } catch { try? FileManager.default.removeItem(at: fileURL) }
             }
         }
     }
@@ -415,6 +556,9 @@ final class MobileBridge {
     }
 
     func stop() {
+        runID = UUID()
+        lanReady = false
+        webReady = false
         let old = process
         process = nil
         try? input?.close()
@@ -432,13 +576,12 @@ final class MobileBridge {
         lanTrusted.removeAll()
         webPending.removeAll()
         webTrusted.removeAll()
-        webDeviceIDs.removeAll()
 
-        let dir = clipsDirectory
-        writer.async {
-            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                for f in files where f.pathExtension.lowercased() == "png" {
-                    try? FileManager.default.removeItem(at: f)
+        for (dir, queue) in [(clipsDirectory, writer), (webClipsDirectory, webrtcWriter)] {
+            queue.async {
+                guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+                for file in files where file.pathExtension.lowercased() == "png" {
+                    try? FileManager.default.removeItem(at: file)
                 }
             }
         }

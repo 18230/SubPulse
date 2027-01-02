@@ -5,6 +5,7 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var coordinator: SubtitleCoordinator
     @ObservedObject var settings: SettingsStore
+    @AppStorage("keepModelsResident") private var keepModelsResident = false
     @StateObject private var hotkeyRecorder = HotkeyRecorder()
 
     var body: some View {
@@ -534,6 +535,18 @@ struct SettingsView: View {
                         coordinator.runDemoTest()
                     }
                 }
+            }
+
+            Section("连接与资源") {
+                TimelineView(.periodic(from: .now, by: 2)) { _ in
+                    VStack(spacing: 6) {
+                        LabeledContent("连接", value: coordinator.connectionSummary)
+                        LabeledContent("驻留内存", value: coordinator.memorySummary)
+                    }
+                }
+                Toggle("保持本地模型常驻", isOn: $keepModelsResident)
+                Text("关闭后，停止字幕、听写和手机服务并空闲 10 分钟会释放模型。下次使用时重新加载。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section("引擎日志") {

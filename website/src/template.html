@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title data-i18n-head="meta.title">{{meta.title}}</title>
+<meta name="description" content="{{meta.desc}}" data-i18n-head="meta.desc">
+<meta name="theme-color" content="#0E7C68">
+<meta name="color-scheme" content="light">
+<meta name="robots" content="index,follow,max-image-preview:large">
+<link rel="canonical" href="https://subpulse.geekicool.com/">
+<link rel="alternate" hreflang="en" href="https://subpulse.geekicool.com/">
+<link rel="alternate" hreflang="zh-Hans" href="https://subpulse.geekicool.com/zh-Hans/">
+<link rel="alternate" hreflang="x-default" href="https://subpulse.geekicool.com/">
+<link rel="icon" type="image/png" sizes="48x48" href="/assets/favicon-48.png">
+<link rel="apple-touch-icon" href="/assets/icon-192.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="SubPulse">
+<meta property="og:url" content="https://subpulse.geekicool.com/">
+<meta property="og:title" content="{{meta.ogtitle}}" data-i18n-head="meta.ogtitle">
+<meta property="og:description" content="{{meta.desc}}" data-i18n-head="meta.desc">
+<meta property="og:image" content="https://subpulse.geekicool.com/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:locale" content="en">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{{meta.ogtitle}}" data-i18n-head="meta.ogtitle">
+<meta name="twitter:description" content="{{meta.desc}}" data-i18n-head="meta.desc">
+<meta name="twitter:image" content="https://subpulse.geekicool.com/assets/og.png">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"SubPulse","operatingSystem":"macOS 14+ (Apple silicon), Android 10-16, Web","applicationCategory":"MultimediaApplication","softwareVersion":"0.9.18","url":"https://subpulse.geekicool.com/","image":"https://subpulse.geekicool.com/assets/og.png","downloadUrl":"https://subpulse.geekicool.com/download/mac","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}</script>
+<style>
+:root{--b:#0E7C68;--bh:#0A6656;--c:#BFF5E2;--t:#111816;--s:#56625E;--bg:#F2F7F5;--line:#E1EAE6;--r:22px;
+--f:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue","PingFang SC","Hiragino Sans GB","Noto Sans","Noto Sans CJK SC","Microsoft YaHei",Arial,sans-serif}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{font-family:var(--f);color:var(--t);background:#fff;line-height:1.55;overflow-x:hidden;-webkit-font-smoothing:antialiased}
+a{color:inherit;text-decoration:none}
+img{display:block;max-width:100%}
+.w{max-width:1160px;margin:0 auto;padding:0 24px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:48px;padding:0 24px;border-radius:999px;font-weight:650;font-size:15px;transition:.2s;cursor:pointer;border:0;font-family:inherit;white-space:nowrap}
+.btn-p{background:var(--b);color:#fff;box-shadow:0 10px 30px -10px rgba(14,124,104,.7)}
+.btn-p:hover{background:var(--bh);transform:translateY(-1px)}
+.btn-g{background:#fff;color:var(--t);border:1.5px solid var(--line)}
+.btn-g:hover{border-color:var(--t)}
+.btn svg{width:20px;height:20px;flex:none}
+header{position:sticky;top:0;z-index:50;background:rgba(255,255,255,.84);backdrop-filter:saturate(180%) blur(16px);-webkit-backdrop-filter:saturate(180%) blur(16px);border-bottom:1px solid transparent;transition:border-color .2s}
+header.sc{border-color:var(--line)}
+.nav{display:flex;align-items:center;height:68px;gap:28px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:750;font-size:20px;letter-spacing:-.02em}
+.brand img{width:34px;height:34px}
+.links{display:flex;gap:20px;margin-left:8px;font-size:14.5px;color:var(--s);white-space:nowrap}
+.links a:hover{color:var(--t)}
+.nr{margin-left:auto;display:flex;align-items:center;gap:10px}
+.lang{position:relative;display:flex;align-items:center}
+.lang svg{position:absolute;left:12px;width:18px;height:18px;pointer-events:none;color:var(--s)}
+.lang select{appearance:none;-webkit-appearance:none;font:inherit;font-size:14px;color:var(--t);background:var(--bg);border:0;border-radius:999px;height:40px;padding:0 30px 0 38px;cursor:pointer}
+.lang:after{content:"";position:absolute;right:14px;width:7px;height:7px;border-right:1.6px solid var(--s);border-bottom:1.6px solid var(--s);transform:translateY(-2px) rotate(45deg);pointer-events:none}
+.nav .btn{min-height:40px;padding:0 18px;font-size:14px}
+.ghi{display:flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:50%;transition:.2s}
+.ghi:hover{background:var(--bg)}
+.ghi svg{width:22px;height:22px}
+.mb{display:none;width:44px;height:44px;border:0;background:none;border-radius:12px;cursor:pointer;align-items:center;justify-content:center}
+.mb span,.mb span:before,.mb span:after{display:block;width:20px;height:2px;background:var(--t);border-radius:2px;position:relative;transition:.25s}
+.mb span:before,.mb span:after{content:"";position:absolute;left:0}
+.mb span:before{top:-6px}.mb span:after{top:6px}
+.open .mb span{background:transparent}.open .mb span:before{top:0;transform:rotate(45deg)}.open .mb span:after{top:0;transform:rotate(-45deg)}
+.mm{display:none}
+.hero{position:relative;padding:72px 0 96px;overflow:hidden}
+.hero:before{content:"";position:absolute;inset:-30% -10% auto auto;width:760px;height:760px;background:radial-gradient(closest-side,rgba(191,245,226,.85),rgba(191,245,226,0));z-index:-1}
+.hero:after{content:"";position:absolute;left:-200px;bottom:-260px;width:620px;height:620px;background:radial-gradient(closest-side,rgba(14,124,104,.12),rgba(14,124,104,0));z-index:-1}
+.hg{display:grid;grid-template-columns:1.1fr .9fr;gap:56px;align-items:center}
+.hg>*{min-width:0}
+.eb{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--b);background:rgba(14,124,104,.09);padding:7px 14px;border-radius:999px}
+.eb i{width:7px;height:7px;border-radius:50%;background:var(--b);box-shadow:0 0 0 4px rgba(14,124,104,.18);animation:pu 2s infinite}
+@keyframes pu{50%{box-shadow:0 0 0 7px rgba(14,124,104,0)}}
+h1{font-size:clamp(36px,4.6vw,56px);line-height:1.08;letter-spacing:-.035em;font-weight:800;margin:22px 0 20px;text-wrap:balance}
+h1 .g{display:block;background:linear-gradient(100deg,#0E7C68,#16A889 60%,#3CC9A4);-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{font-size:18px;color:var(--s);max-width:560px}
+.ctas{display:flex;flex-wrap:wrap;gap:12px;margin:32px 0 16px}
+.hm{font-size:13.5px;color:var(--s)}
+/* demo */
+.demo{position:relative}
+.vid{position:relative;border-radius:20px;overflow:hidden;background:#0d1412;box-shadow:0 40px 80px -30px rgba(12,40,34,.5),0 0 0 1px rgba(0,0,0,.06);aspect-ratio:16/10.5}
+.vt{display:flex;align-items:center;gap:7px;height:34px;padding:0 14px;background:#1b2421;color:#9fb0aa;font-size:12px}
+.vt i{width:11px;height:11px;border-radius:50%;background:#ff5f57}.vt i:nth-child(2){background:#febc2e}.vt i:nth-child(3){background:#28c840}
+.vt span{margin-left:10px}
+.stage{position:absolute;inset:34px 0 0;background:radial-gradient(120% 90% at 30% 20%,#2b4a43,#0f1c19 70%)}
+.stage:before{content:"";position:absolute;left:10%;top:16%;width:38%;height:46%;border-radius:14px;background:linear-gradient(160deg,#3f6b61,#21403a);opacity:.7}
+.stage:after{content:"";position:absolute;right:10%;top:30%;width:30%;height:8px;border-radius:4px;background:#4f7a70;box-shadow:0 22px 0 #3f665d,0 44px 0 #3f665d,0 66px 0 #36574f;opacity:.8}
+.wave{position:absolute;left:10%;bottom:44%;display:flex;gap:4px;align-items:flex-end;height:40px}
+.wave b{width:4px;border-radius:2px;background:var(--c);opacity:.85;animation:wv 1.1s ease-in-out infinite}
+@keyframes wv{0%,100%{height:8px}50%{height:36px}}
+.live{position:absolute;right:14px;top:48px;display:flex;gap:8px;font-size:11px;font-weight:700;letter-spacing:.04em}
+.live span{padding:4px 9px;border-radius:999px;background:rgba(255,255,255,.12);color:#dff;backdrop-filter:blur(6px)}
+.live span:first-child{background:#e5484d;color:#fff}
+.bar{position:absolute;left:6%;right:6%;bottom:6%;padding:14px 18px;border-radius:14px;background:rgba(10,16,14,.78);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(191,245,226,.18);min-height:92px}
+.bar .o{color:#e9f1ee;font-size:14.5px;line-height:1.4}
+.bar .t{color:var(--c);font-size:16px;font-weight:650;line-height:1.45;margin-top:4px}
+.bar .o,.bar .t{transition:opacity .35s}
+.bar.fade .o,.bar.fade .t{opacity:0}
+.cur:after{content:"▍";color:var(--c);animation:bl 1s steps(1) infinite;margin-left:1px}
+@keyframes bl{50%{opacity:0}}
+.ph{position:absolute;right:-18px;bottom:-34px;width:118px;aspect-ratio:9/19;border-radius:22px;background:#111;padding:6px;box-shadow:0 30px 50px -20px rgba(0,0,0,.5)}
+.ph div{height:100%;border-radius:17px;background:linear-gradient(180deg,#e9f5f0,#fff);display:flex;flex-direction:column;justify-content:flex-end;padding:8px}
+.ph p{font-size:7.5px;line-height:1.35;background:#0f1a17;color:var(--c);border-radius:7px;padding:5px 6px}
+.ph p em{display:block;font-style:normal;color:#dfe9e5}
+section{padding:96px 0}
+.k{font-size:13px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--b);margin-bottom:12px}
+h2{font-size:clamp(28px,3.6vw,42px);line-height:1.15;letter-spacing:-.03em;font-weight:800;max-width:760px;text-wrap:balance}
+.ls{font-size:17px;color:var(--s);max-width:680px;margin-top:14px}
+.pg{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:44px}
+.pc{background:var(--bg);border-radius:var(--r);padding:30px}
+.pc .ic,.fc .ic{width:48px;height:48px;border-radius:14px;background:#fff;color:var(--b);display:flex;align-items:center;justify-content:center;margin-bottom:20px;box-shadow:0 1px 0 var(--line)}
+.ic svg{width:24px;height:24px}
+.pc .n{font-size:44px;font-weight:800;color:var(--b);letter-spacing:-.04em;line-height:48px;margin-bottom:20px}
+h3{font-size:19px;letter-spacing:-.01em;margin-bottom:8px;text-wrap:balance}
+.pc p,.fc p,.st p,.ac p{color:var(--s);font-size:15.5px}
+.fsec{background:var(--bg)}
+.fg{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:44px}
+.fc{background:#fff;border-radius:var(--r);padding:28px;border:1px solid var(--line)}
+.sg{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:44px;counter-reset:s}
+.st{position:relative;padding:30px;border-radius:var(--r);border:1px solid var(--line)}
+.st:before{counter-increment:s;content:counter(s);display:flex;align-items:center;justify-content:center;width:38px;height:38px;border-radius:50%;background:var(--b);color:#fff;font-weight:750;margin-bottom:18px}
+.asec{background:linear-gradient(180deg,#0f1c19,#13302a);color:#eef6f3}
+.asec .k{color:var(--c)}
+.asec .ls{color:#b6c8c2}
+.ag{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:44px}
+.ac{background:rgba(255,255,255,.05);border:1px solid rgba(191,245,226,.14);border-radius:var(--r);padding:28px}
+.ac .ic{width:48px;height:48px;border-radius:14px;background:rgba(191,245,226,.12);color:var(--c);display:flex;align-items:center;justify-content:center;margin-bottom:20px}
+.ac p{color:#b6c8c2}
+.ad{margin-top:32px}
+.ad .btn{background:var(--c);color:#0f1c19}
+.ad .btn:hover{background:#fff}
+/* gallery */
+.gal-group{margin-top:48px}
+.gal-group:first-of-type{margin-top:40px}
+.gal-h{font-size:15px;font-weight:700;color:var(--t);display:flex;align-items:center;gap:10px;margin-bottom:18px}
+.gal-h:before{content:"";width:18px;height:3px;border-radius:2px;background:var(--b)}
+.gal-hero{border-radius:22px;overflow:hidden;border:1px solid var(--line);background:#0f1c19;box-shadow:0 28px 60px -34px rgba(15,41,37,.45)}
+.gal-hero img{width:100%;height:auto}
+.gal-mac{display:grid;grid-template-columns:repeat(2,1fr);gap:22px}
+.gcard{margin:0}
+.gcard .frame{border-radius:18px;overflow:hidden;border:1px solid var(--line);background:#fff;box-shadow:0 18px 40px -28px rgba(15,41,37,.35);transition:transform .25s ease,box-shadow .25s ease}
+.gcard:hover .frame{transform:translateY(-3px);box-shadow:0 24px 48px -28px rgba(15,41,37,.42)}
+.gcard img{width:100%;height:auto}
+.gcap{margin-top:11px;font-size:13.5px;color:var(--s);line-height:1.45;text-align:center}
+.gal-and{display:grid;grid-template-columns:repeat(4,1fr);gap:20px}
+.gphone{margin:0;display:flex;flex-direction:column;align-items:center}
+.gphone .pframe{width:100%;border-radius:20px;overflow:hidden;background:#f3f6f5;box-shadow:0 22px 44px -26px rgba(15,41,37,.36);transition:transform .25s ease,box-shadow .25s ease}
+.gphone:hover .pframe{transform:translateY(-4px);box-shadow:0 28px 52px -26px rgba(15,41,37,.44)}
+.gphone img{width:100%;height:auto}
+/* web companion */
+.wsec{background:var(--bg)}
+.wg{display:grid;grid-template-columns:.95fr 1.05fr;gap:56px;align-items:center}
+.wg>*{min-width:0}
+.wlist{display:flex;flex-direction:column;gap:14px;margin-top:28px}
+.witem{display:flex;gap:14px;align-items:flex-start;background:#fff;border:1px solid var(--line);border-radius:18px;padding:16px 18px}
+.witem .wi{width:34px;height:34px;border-radius:10px;background:rgba(14,124,104,.09);color:var(--b);display:flex;align-items:center;justify-content:center;flex:none;margin-top:2px}
+.witem .wi svg{width:18px;height:18px}
+.witem b{display:block;font-size:15.5px;color:var(--t);margin-bottom:2px}
+.witem span{font-size:14px;color:var(--s);line-height:1.48}
+.wcta{display:flex;flex-wrap:wrap;align-items:center;gap:16px;margin-top:28px}
+.wnote{font-size:13px;color:var(--s);margin-top:16px;line-height:1.55;max-width:520px}
+.wshots{display:grid;grid-template-columns:repeat(2,1fr);gap:20px;align-items:start}
+.wshot{margin:0}
+.wshot.offset{margin-top:28px}
+.wshot .pframe{border-radius:22px;overflow:hidden;background:#f3f6f5;box-shadow:0 28px 56px -28px rgba(15,41,37,.42);transition:transform .25s ease}
+.wshot:hover .pframe{transform:translateY(-4px)}
+.wshot img{width:100%;height:auto}
+.mg{display:grid;grid-template-columns:1fr 1fr;gap:56px;align-items:center}
+.mt{border-radius:var(--r);border:1px solid var(--line);overflow:hidden}
+.mt div{display:flex;justify-content:space-between;gap:16px;padding:18px 24px;border-top:1px solid var(--line);font-size:15.5px}
+.mt div:first-child{border-top:0}
+.mt span{color:var(--s)}
+.mt b{font-weight:650;text-align:right}
+.lsec{background:var(--bg)}
+.chips{display:flex;flex-wrap:wrap;gap:10px;margin-top:36px}
+.chips span{background:#fff;border:1px solid var(--line);border-radius:999px;padding:8px 16px;font-size:14.5px}
+.faq{display:grid;grid-template-columns:.8fr 1.2fr;gap:56px}
+details{border-bottom:1px solid var(--line);padding:20px 0}
+details:first-child{padding-top:0}
+summary{cursor:pointer;font-weight:650;font-size:17px;list-style:none;display:flex;justify-content:space-between;gap:20px}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"+";font-size:22px;line-height:1;color:var(--s);transition:.2s}
+details[open] summary:after{transform:rotate(45deg)}
+details p{color:var(--s);margin-top:10px;font-size:15.5px}
+.cta{margin:0 24px 80px;border-radius:32px;background:radial-gradient(90% 120% at 80% 0%,#1f8f78,#0b4e42);color:#fff;text-align:center;padding:72px 24px}
+.cta img{width:72px;height:72px;margin:0 auto 22px}
+.cta h2{margin:0 auto;color:#fff}
+.cta p{color:#cfe9e1;margin-top:12px;font-size:17px}
+.cbs{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;margin-top:30px}
+.cbs .btn{background:#fff;color:var(--t)}
+.cbs .btn.sec{background:rgba(255,255,255,.12);color:#fff;border:1px solid rgba(255,255,255,.3)}
+.cbs .btn:hover{transform:translateY(-1px)}
+.small{display:block;margin-top:18px;font-size:14px;color:#cfe9e1;text-decoration:underline;text-underline-offset:3px}
+footer{border-top:1px solid var(--line);padding:30px 0;font-size:14px;color:var(--s)}
+footer .w{display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between}
+footer .brand{font-size:16px;color:var(--t)}
+footer .brand img{width:26px;height:26px}
+.fl{display:flex;gap:20px}
+.fl a:hover{color:var(--t)}
+.js .rv{opacity:0;transform:translateY(16px);transition:opacity .6s,transform .6s}
+.js .rv.in{opacity:1;transform:none}
+@media (prefers-reduced-motion:reduce){.js .rv{opacity:1;transform:none}.wave b,.eb i{animation:none}}
+@media (max-width:960px){
+ .links,.nr .ghi,.nr .lang,.nr .btn{display:none}.mb{display:flex}
+ .mm{position:absolute;left:0;right:0;top:68px;background:#fff;border-bottom:1px solid var(--line);padding:12px 24px 24px;flex-direction:column;gap:6px}
+ .open .mm{display:flex}.mm .l{padding:12px 0;font-size:17px;border-bottom:1px solid var(--line)}.mm .lang{margin:12px 0}.mm .lang select{width:100%;max-width:none}
+ .hg,.mg,.faq,.wg{grid-template-columns:1fr;gap:44px}
+ .pg,.fg,.sg,.ag,.gal-mac{grid-template-columns:1fr}
+ .gal-and{grid-template-columns:repeat(2,1fr);gap:16px}
+ .wshot.offset{margin-top:0}
+ .ph{right:8px;width:96px;bottom:-28px}
+ section{padding:72px 0}
+}
+@media (max-width:520px){.bar .o{font-size:12.5px}.bar .t{font-size:14px}.bar{min-height:84px;padding:11px 14px}.ctas .btn{width:100%}.ph{display:none}.wshots{gap:12px}.gcap{font-size:12.5px}}
+</style>
+<script>document.documentElement.className+=" js"</script>
+</head>
+<body>
+<header id="hdr">
+ <div class="w nav">
+  <a class="brand" href="#top" aria-label="SubPulse"><img src="/assets/logo.png" alt="" width="34" height="34">SubPulse</a>
+  <nav class="links">
+   <a href="#features" data-i18n="nav.features">{{nav.features}}</a>
+   <a href="#gallery" data-i18n="nav.gallery">{{nav.gallery}}</a>
+   <a href="#android" data-i18n="nav.android">{{nav.android}}</a>
+   <a href="#web" data-i18n="nav.web">{{nav.web}}</a>
+   <a href="#privacy" data-i18n="nav.models">{{nav.models}}</a>
+   <a href="#faq" data-i18n="nav.faq">{{nav.faq}}</a>
+   <a href="https://geekicool.com/t/topic/758" target="_blank" rel="noopener" data-i18n="nav.community">{{nav.community}}</a>
+  </nav>
+  <div class="nr">
+   <a class="ghi" href="@@GH@@" target="_blank" rel="noopener" aria-label="GitHub" title="GitHub">@@I_GH@@</a>
+   <label class="lang">@@I_GLOBE@@<select class="ls-sel" aria-label="Language" data-i18n-aria="nav.language"></select></label>
+   <a class="btn btn-p" href="#download" data-i18n="nav.download">{{nav.download}}</a>
+   <button class="mb" aria-label="Menu" aria-expanded="false" data-i18n-aria="nav.menu"><span></span></button>
+  </div>
+ </div>
+ <div class="mm">
+  <a class="l" href="#features" data-i18n="nav.features">{{nav.features}}</a>
+  <a class="l" href="#gallery" data-i18n="nav.gallery">{{nav.gallery}}</a>
+  <a class="l" href="#how" data-i18n="nav.how">{{nav.how}}</a>
+  <a class="l" href="#android" data-i18n="nav.android">{{nav.android}}</a>
+  <a class="l" href="#web" data-i18n="nav.web">{{nav.web}}</a>
+  <a class="l" href="#privacy" data-i18n="nav.models">{{nav.models}}</a>
+  <a class="l" href="#faq" data-i18n="nav.faq">{{nav.faq}}</a>
+  <a class="l" href="https://geekicool.com/t/topic/758" target="_blank" rel="noopener" data-i18n="nav.community">{{nav.community}}</a>
+  <a class="l" href="@@GH@@" target="_blank" rel="noopener" data-i18n="foot.github">{{foot.github}}</a>
+  <label class="lang">@@I_GLOBE@@<select class="ls-sel" aria-label="Language" data-i18n-aria="nav.language"></select></label>
+  <a class="btn btn-p" href="@@DL_MAC@@">@@I_APPLE@@<span data-i18n="dl.mac">{{dl.mac}}</span></a>
+ </div>
+</header>
+
+<main id="top">
+<section class="hero">
+ <div class="w hg">
+  <div class="rv">
+   <span class="eb"><i></i><span data-i18n="hero.eyebrow">{{hero.eyebrow}}</span></span>
+   <h1><span data-i18n="hero.title1">{{hero.title1}}</span><span class="g" data-i18n="hero.title2">{{hero.title2}}</span></h1>
+   <p class="sub" data-i18n="hero.sub">{{hero.sub}}</p>
+   <div class="ctas">
+    <a class="btn btn-p" href="@@DL_MAC@@">@@I_APPLE@@<span data-i18n="hero.cta1">{{hero.cta1}}</span></a>
+    <a class="btn btn-g" href="#android">@@I_ANDROID@@<span data-i18n="hero.cta2">{{hero.cta2}}</span></a>
+   </div>
+   <p class="hm" data-i18n="hero.meta">{{hero.meta}}</p>
+  </div>
+  <div class="demo rv" aria-hidden="true">
+   <div class="vid">
+    <div class="vt"><i></i><i></i><i></i><span data-i18n="demo.title">{{demo.title}}</span></div>
+    <div class="stage">
+     <div class="wave"><b style="animation-delay:-.1s"></b><b style="animation-delay:-.5s"></b><b style="animation-delay:-.3s"></b><b style="animation-delay:-.8s"></b><b style="animation-delay:-.2s"></b><b style="animation-delay:-.6s"></b><b style="animation-delay:-.4s"></b></div>
+     <div class="live"><span data-i18n="demo.live">{{demo.live}}</span><span data-i18n="demo.on">{{demo.on}}</span></div>
+     <div class="bar" id="bar"><div class="o" id="bo">{{demo.o1}}</div><div class="t" id="bt">{{demo.t1}}</div></div>
+    </div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section id="features-why">
+ <div class="w">
+  <p class="k rv" data-i18n="pts.kicker">{{pts.kicker}}</p>
+  <h2 class="rv" data-i18n="pts.title">{{pts.title}}</h2>
+  <div class="pg">
+   <article class="pc rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 11h10M7 15h6"/></svg></div><h3 data-i18n="pt1.title">{{pt1.title}}</h3><p data-i18n="pt1.body">{{pt1.body}}</p></article>
+   <article class="pc rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.4-7.5 9.5-4.3-1.1-7.5-4.9-7.5-9.5V6L12 3z"/><path d="M9 12l2.2 2.2L15.5 10"/></svg></div><h3 data-i18n="pt2.title">{{pt2.title}}</h3><p data-i18n="pt2.body">{{pt2.body}}</p></article>
+   <article class="pc rv"><div class="n">34</div><h3 data-i18n="pt3.title">{{pt3.title}}</h3><p data-i18n="pt3.body">{{pt3.body}}</p></article>
+  </div>
+ </div>
+</section>
+
+<section class="fsec" id="features">
+ <div class="w">
+  <p class="k rv" data-i18n="feat.kicker">{{feat.kicker}}</p>
+  <h2 class="rv" data-i18n="feat.title">{{feat.title}}</h2>
+  <div class="fg">
+   <div class="fc rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><rect x="6" y="13" width="12" height="4" rx="1.5"/></svg></div><h3 data-i18n="f1.title">{{f1.title}}</h3><p data-i18n="f1.body">{{f1.body}}</p></div>
+   <div class="fc rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 010 7M18.5 5.5a9 9 0 010 13"/></svg></div><h3 data-i18n="f2.title">{{f2.title}}</h3><p data-i18n="f2.body">{{f2.body}}</p></div>
+   <div class="fc rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9 2h6"/></svg></div><h3 data-i18n="f3.title">{{f3.title}}</h3><p data-i18n="f3.body">{{f3.body}}</p></div>
+   <div class="fc rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5z"/><path d="M14 3v5h5M12 18v-6M9.5 15.5L12 18l2.5-2.5"/></svg></div><h3 data-i18n="f4.title">{{f4.title}}</h3><p data-i18n="f4.body">{{f4.body}}</p></div>
+   <div class="fc rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg></div><h3 data-i18n="f5.title">{{f5.title}}</h3><p data-i18n="f5.body">{{f5.body}}</p></div>
+   <div class="fc rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4.5 4.5 0 01-.7-8.95A6 6 0 0117.7 8.1 4 4 0 0117 18H7z"/></svg></div><h3 data-i18n="f6.title">{{f6.title}}</h3><p data-i18n="f6.body">{{f6.body}}</p></div>
+  </div>
+ </div>
+</section>
+
+<section id="gallery">
+ <div class="w">
+  <p class="k rv" data-i18n="gal.kicker">{{gal.kicker}}</p>
+  <h2 class="rv" data-i18n="gal.title">{{gal.title}}</h2>
+  <p class="ls rv" data-i18n="gal.sub">{{gal.sub}}</p>
+
+  <div class="gal-group rv">
+   <div class="gal-h" data-i18n="gal.mac">{{gal.mac}}</div>
+   <figure class="gcard">
+    <div class="gal-hero"><img src="/assets/ui/mac-overlay.png" alt="SubPulse macOS dual-line floating caption overlay" width="888" height="122" loading="lazy"></div>
+    <figcaption class="gcap" data-i18n="gal.overlay">{{gal.overlay}}</figcaption>
+   </figure>
+  </div>
+
+  <div class="gal-group">
+   <div class="gal-mac">
+    <figure class="gcard rv">
+     <div class="frame"><img src="/assets/ui/mac-models.png" alt="SubPulse Model Manager" width="648" height="610" loading="lazy"></div>
+     <figcaption class="gcap" data-i18n="gal.m1">{{gal.m1}}</figcaption>
+    </figure>
+    <figure class="gcard rv">
+     <div class="frame"><img src="/assets/ui/mac-voice-mobile.png" alt="SubPulse Voice and Mobile settings" width="648" height="610" loading="lazy"></div>
+     <figcaption class="gcap" data-i18n="gal.m2">{{gal.m2}}</figcaption>
+    </figure>
+    <figure class="gcard rv">
+     <div class="frame"><img src="/assets/ui/mac-engine.png" alt="SubPulse Engine and Audio settings" width="648" height="610" loading="lazy"></div>
+     <figcaption class="gcap" data-i18n="gal.m3">{{gal.m3}}</figcaption>
+    </figure>
+    <figure class="gcard rv">
+     <div class="frame"><img src="/assets/ui/mac-appearance.png" alt="SubPulse Overlay Style settings" width="648" height="610" loading="lazy"></div>
+     <figcaption class="gcap" data-i18n="gal.m4">{{gal.m4}}</figcaption>
+    </figure>
+   </div>
+  </div>
+
+  <div class="gal-group">
+   <div class="gal-h rv" data-i18n="gal.and">{{gal.and}}</div>
+   <div class="gal-and">
+    <figure class="gphone rv">
+     <div class="pframe"><img src="/assets/ui/android-live.png" alt="SubPulse Android Live Translation" width="540" height="1099" loading="lazy"></div>
+     <figcaption class="gcap" data-i18n="gal.a1">{{gal.a1}}</figcaption>
+    </figure>
+    <figure class="gphone rv">
+     <div class="pframe"><img src="/assets/ui/android-voice.png" alt="SubPulse Android Voice Input" width="540" height="1099" loading="lazy"></div>
+     <figcaption class="gcap" data-i18n="gal.a2">{{gal.a2}}</figcaption>
+    </figure>
+    <figure class="gphone rv">
+     <div class="pframe"><img src="/assets/ui/android-voice-recording.png" alt="SubPulse Android gesture slide rail" width="540" height="1099" loading="lazy"></div>
+     <figcaption class="gcap" data-i18n="gal.a3">{{gal.a3}}</figcaption>
+    </figure>
+    <figure class="gphone rv">
+     <div class="pframe"><img src="/assets/ui/android-clipboard.png" alt="SubPulse Android Shared Clipboard" width="540" height="1099" loading="lazy"></div>
+     <figcaption class="gcap" data-i18n="gal.a4">{{gal.a4}}</figcaption>
+    </figure>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section id="how">
+ <div class="w">
+  <p class="k rv" data-i18n="how.kicker">{{how.kicker}}</p>
+  <h2 class="rv" data-i18n="how.title">{{how.title}}</h2>
+  <div class="sg">
+   <div class="st rv"><h3 data-i18n="s1.title">{{s1.title}}</h3><p data-i18n="s1.body">{{s1.body}}</p></div>
+   <div class="st rv"><h3 data-i18n="s2.title">{{s2.title}}</h3><p data-i18n="s2.body">{{s2.body}}</p></div>
+   <div class="st rv"><h3 data-i18n="s3.title">{{s3.title}}</h3><p data-i18n="s3.body">{{s3.body}}</p></div>
+  </div>
+ </div>
+</section>
+
+<section class="asec" id="android">
+ <div class="w">
+  <p class="k rv" data-i18n="and.kicker">{{and.kicker}}</p>
+  <h2 class="rv" data-i18n="and.title">{{and.title}}</h2>
+  <p class="ls rv" data-i18n="and.sub">{{and.sub}}</p>
+  <div class="ag">
+   <div class="ac rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M9 15h6M9 12h4"/></svg></div><h3 data-i18n="a1.title">{{a1.title}}</h3><p data-i18n="a1.body">{{a1.body}}</p></div>
+   <div class="ac rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0013 0M12 17.5V21"/></svg></div><h3 data-i18n="a2.title">{{a2.title}}</h3><p data-i18n="a2.body">{{a2.body}}</p></div>
+   <div class="ac rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1M9 11h6M9 15h4"/></svg></div><h3 data-i18n="a3.title">{{a3.title}}</h3><p data-i18n="a3.body">{{a3.body}}</p></div>
+  </div>
+  <div class="ad rv"><a class="btn" href="@@DL_APK@@">@@I_ANDROID@@<span data-i18n="dl.android">{{dl.android}}</span></a></div>
+ </div>
+</section>
+
+<section class="wsec" id="web">
+ <div class="w wg">
+  <div class="rv">
+   <p class="k" data-i18n="web.kicker">{{web.kicker}}</p>
+   <h2 data-i18n="web.title">{{web.title}}</h2>
+   <p class="ls" data-i18n="web.sub">{{web.sub}}</p>
+   <div class="wlist">
+    <div class="witem">
+     <div class="wi"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg></div>
+     <div><b data-i18n="web.p1.t">{{web.p1.t}}</b><span data-i18n="web.p1.b">{{web.p1.b}}</span></div>
+    </div>
+    <div class="witem">
+     <div class="wi"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.4-7.5 9.5-4.3-1.1-7.5-4.9-7.5-9.5V6L12 3z"/><path d="M9 12l2.2 2.2L15.5 10"/></svg></div>
+     <div><b data-i18n="web.p2.t">{{web.p2.t}}</b><span data-i18n="web.p2.b">{{web.p2.b}}</span></div>
+    </div>
+    <div class="witem">
+     <div class="wi"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0013 0M12 17.5V21"/></svg></div>
+     <div><b data-i18n="web.p3.t">{{web.p3.t}}</b><span data-i18n="web.p3.b">{{web.p3.b}}</span></div>
+    </div>
+   </div>
+   <div class="wcta">
+    <a class="btn btn-p" href="/m/">@@I_GLOBE@@<span data-i18n="web.cta">{{web.cta}}</span></a>
+   </div>
+   <p class="wnote" data-i18n="web.note">{{web.note}}</p>
+  </div>
+  <div class="wshots rv">
+   <figure class="wshot">
+    <div class="pframe"><img src="/assets/ui/web-voice.png" alt="SubPulse Web Companion Voice Input" width="540" height="954" loading="lazy"></div>
+    <figcaption class="gcap" data-i18n="web.cap1">{{web.cap1}}</figcaption>
+   </figure>
+   <figure class="wshot offset">
+    <div class="pframe"><img src="/assets/ui/web-clip.png" alt="SubPulse Web Companion Shared Clipboard" width="540" height="954" loading="lazy"></div>
+    <figcaption class="gcap" data-i18n="web.cap2">{{web.cap2}}</figcaption>
+   </figure>
+  </div>
+ </div>
+</section>
+
+<section id="privacy">
+ <div class="w mg">
+  <div>
+   <p class="k rv" data-i18n="mod.kicker">{{mod.kicker}}</p>
+   <h2 class="rv" data-i18n="mod.title">{{mod.title}}</h2>
+   <p class="ls rv" data-i18n="mod.sub">{{mod.sub}}</p>
+  </div>
+  <div class="mt rv">
+   <div><span data-i18n="m1.k">{{m1.k}}</span><b data-i18n="m1.v">{{m1.v}}</b></div>
+   <div><span data-i18n="m2.k">{{m2.k}}</span><b data-i18n="m2.v">{{m2.v}}</b></div>
+   <div><span data-i18n="m3.k">{{m3.k}}</span><b data-i18n="m3.v">{{m3.v}}</b></div>
+   <div><span data-i18n="m4.k">{{m4.k}}</span><b data-i18n="m4.v">{{m4.v}}</b></div>
+  </div>
+ </div>
+</section>
+
+<section class="lsec" id="languages">
+ <div class="w">
+  <p class="k rv" data-i18n="langs.kicker">{{langs.kicker}}</p>
+  <h2 class="rv" data-i18n="langs.title">{{langs.title}}</h2>
+  <p class="ls rv" data-i18n="langs.sub">{{langs.sub}}</p>
+  <div class="chips rv">@@CHIPS@@</div>
+ </div>
+</section>
+
+<section id="faq">
+ <div class="w faq">
+  <div><p class="k rv" data-i18n="faq.kicker">{{faq.kicker}}</p><h2 class="rv" data-i18n="faq.title">{{faq.title}}</h2></div>
+  <div class="rv">@@FAQ@@</div>
+ </div>
+</section>
+
+<div class="cta rv" id="download">
+ <img src="/assets/icon-192.png" alt="SubPulse" width="72" height="72" loading="lazy">
+ <h2 data-i18n="cta.title">{{cta.title}}</h2>
+ <p data-i18n="cta.sub">{{cta.sub}}</p>
+ <div class="cbs">
+  <a class="btn" href="@@DL_MAC@@">@@I_APPLE@@<span data-i18n="dl.mac">{{dl.mac}}</span></a>
+  <a class="btn sec" href="@@DL_APK@@">@@I_ANDROID@@<span data-i18n="dl.android">{{dl.android}}</span></a>
+  <a class="btn sec" href="/m/">@@I_GLOBE@@<span data-i18n="dl.web">{{dl.web}}</span></a>
+ </div>
+ <a class="small" href="@@REL@@" target="_blank" rel="noopener" data-i18n="dl.notes">{{dl.notes}}</a>
+</div>
+</main>
+
+<footer><div class="w">
+ <span class="brand"><img src="/assets/logo.png" alt="" width="26" height="26">SubPulse</span>
+ <span class="fl"><a href="@@REL@@" target="_blank" rel="noopener" data-i18n="foot.release">{{foot.release}}</a><a href="@@GH@@" target="_blank" rel="noopener" data-i18n="foot.github">{{foot.github}}</a><a href="https://geekicool.com/t/topic/758" target="_blank" rel="noopener" data-i18n="nav.community">{{nav.community}}</a></span>
+ <span>© <span id="yr">2026</span> SubPulse. <span data-i18n="foot.rights">{{foot.rights}}</span></span>
+</div></footer>
+
+<script type="application/json" id="i18n">@@DICT@@</script>
+<script>
+(function(){
+var D=JSON.parse(document.getElementById('i18n').textContent);
+var NAMES={"en":"English","zh-Hans":"简体中文"},CODES=Object.keys(NAMES),SITE="https://subpulse.geekicool.com";
+function pick(){var s=location.pathname.split('/')[1]||'';for(var i=0;i<CODES.length;i++)if(CODES[i].toLowerCase()===s.toLowerCase())return CODES[i];return null}
+var cur=pick()||'en';
+function t(k){return (D[cur]&&D[cur][k])||D.en[k]||''}
+function apply(){
+ document.documentElement.lang=cur;
+ document.querySelectorAll('[data-i18n]').forEach(function(e){var v=t(e.getAttribute('data-i18n'));if(v)e.textContent=v});
+ document.querySelectorAll('[data-i18n-aria]').forEach(function(e){e.setAttribute('aria-label',t(e.getAttribute('data-i18n-aria')))});
+ document.title=t('meta.title');
+ document.querySelectorAll('meta[data-i18n-head]').forEach(function(e){e.setAttribute('content',t(e.getAttribute('data-i18n-head')))});
+ document.querySelectorAll('.ls-sel').forEach(function(s){s.value=cur});
+}
+document.querySelectorAll('.ls-sel').forEach(function(s){
+ CODES.forEach(function(c){var o=document.createElement('option');o.value=c;o.textContent=NAMES[c];s.appendChild(o)});
+ s.value=cur;
+ s.addEventListener('change',function(){cur=s.value;try{localStorage.setItem('sp-lang',cur)}catch(e){}history.replaceState(null,'',(cur==='en'?'/':'/'+cur+'/')+location.hash);apply()});
+});
+if(!pick()){var saved=null;try{saved=localStorage.getItem('sp-lang')}catch(e){}
+ var nav=(navigator.languages||[navigator.language||'']).join(',').toLowerCase();
+ if(saved==='zh-Hans'||(!saved&&/^zh/.test(nav))){cur='zh-Hans';history.replaceState(null,'','/zh-Hans/'+location.hash)}}
+apply();
+// header + menu
+var h=document.getElementById('hdr');addEventListener('scroll',function(){h.classList.toggle('sc',scrollY>8)},{passive:true});
+var mb=h.querySelector('.mb');mb.addEventListener('click',function(){var o=h.classList.toggle('open');mb.setAttribute('aria-expanded',o)});
+h.querySelectorAll('.mm a').forEach(function(a){a.addEventListener('click',function(){h.classList.remove('open')})});
+document.getElementById('yr').textContent=new Date().getFullYear();
+// reveal
+if('IntersectionObserver' in window){var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{threshold:.12});document.querySelectorAll('.rv').forEach(function(e){io.observe(e)})}else document.querySelectorAll('.rv').forEach(function(e){e.classList.add('in')});
+// caption demo
+var bar=document.getElementById('bar'),bo=document.getElementById('bo'),bt=document.getElementById('bt'),i=0,red=matchMedia('(prefers-reduced-motion:reduce)').matches;
+function line(){var o=t('demo.o'+(i+1)),tr=t('demo.t'+(i+1));
+ if(red){bo.textContent=o;bt.textContent=tr;return}
+ bar.classList.add('fade');setTimeout(function(){bo.textContent='';bt.textContent='';bar.classList.remove('fade');bo.classList.add('cur');
+  var w=o.split(' '),n=0;var iv=setInterval(function(){n++;bo.textContent=w.slice(0,n).join(' ');if(n>=w.length){clearInterval(iv);bo.classList.remove('cur');setTimeout(function(){bt.textContent=tr},260)}},120)},380)}
+line();setInterval(function(){i=(i+1)%3;line()},5200);
+})();
+</script>
+</body>
+</html>

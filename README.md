@@ -77,6 +77,8 @@ Speech recognition (`Qwen3-ASR`) and translation (`Hy-MT2`) run locally on Apple
 
 No App Store install, no certificate, no QR code: open [**subpulse.geekicool.com/m/**](https://subpulse.geekicool.com/m/) on the same Wi-Fi as your Mac for voice input and bidirectional clipboard sync over a direct **LAN-only WebRTC DataChannel** (zero TURN relay—audio and clipboard never pass through public servers). Approve the device once on Mac under **语音与手机** (labeled **网页**).
 
+Open **电脑与隐私** to switch Macs or manage clipboard history. Browser history is off by default. Clearing it only affects the current browser. Reconnecting can sync recent items from the Mac again. For image transfers and delivery confirmations, update the Mac app to v0.9.18 or later.
+
 > For detailed Chinese setup notes and gesture instructions, see [安装说明.txt](安装说明.txt).
 
 ---

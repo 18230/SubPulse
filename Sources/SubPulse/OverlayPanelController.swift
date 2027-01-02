@@ -154,11 +154,6 @@ final class OverlayPanelController {
             .store(in: &cancellables)
     }
 
-    func show() {
-        settings.isOverlayVisible = true
-        panel?.orderFrontRegardless()
-    }
-
     private func resizePanelHeight(to rawHeight: CGFloat) {
         guard let panel else { return }
         let targetHeight = max(58, min(180, ceil(rawHeight)))

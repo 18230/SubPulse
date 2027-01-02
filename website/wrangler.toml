@@ -1,0 +1,21 @@
+name = "subpulse-site"
+main = "worker.js"
+compatibility_date = "2025-11-01"
+workers_dev = false
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[routes]]
+pattern = "subpulse.geekicool.com"
+custom_domain = true
+
+[[durable_objects.bindings]]
+name = "LAN_ROOMS"
+class_name = "LanRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LanRoom"]

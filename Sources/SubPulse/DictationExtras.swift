@@ -21,7 +21,7 @@ final class ClipboardTracker {
         NSPasteboard.PasteboardType("com.agilebits.onepassword"),
     ]
 
-    private static let imageTypes: [NSPasteboard.PasteboardType] = [
+    nonisolated private static let imageTypes: [NSPasteboard.PasteboardType] = [
         .png,
         .tiff,
         NSPasteboard.PasteboardType("public.jpeg"),
@@ -172,36 +172,37 @@ final class ClipboardTracker {
 
     nonisolated static func pngData(from snapshot: VoiceInput.PasteboardSnapshot, maxBytes: Int = 10 * 1024 * 1024) -> (data: Data, width: Int, height: Int)? {
         guard let pairs = snapshot.items.first else { return nil }
-        func dimensions(for data: Data) -> (Int, Int) {
-            if let rep = NSBitmapImageRep(data: data) {
-                return (rep.pixelsWide, rep.pixelsHigh)
-            }
-            if let img = NSImage(data: data) {
-                return (Int(img.size.width), Int(img.size.height))
-            }
-            return (0, 0)
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        let png = pairs.first { $0.0 == .png }?.1
+        let source: CGImageSource?
+        if let data = png ?? pairs.first(where: { imageTypes.contains($0.0) })?.1 {
+            source = CGImageSourceCreateWithData(data as CFData, options)
+        } else if let raw = pairs.first(where: { $0.0 == .fileURL })?.1,
+                  let string = String(data: raw, encoding: .utf8), let url = URL(string: string), url.isFileURL {
+            source = CGImageSourceCreateWithURL(url as CFURL, options)
+        } else { return nil }
+        guard let source,
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+              let w = info[kCGImagePropertyPixelWidth] as? Int,
+              let h = info[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0 else { return nil }
+        if let png, png.count <= maxBytes, max(w, h) <= 2560 { return (png, w, h) }
+        // Bound decoded dimensions before converting screenshots or Finder images to PNG.
+        var edge = min(2560, max(w, h))
+        for _ in 0..<5 {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: edge
+            ]
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary),
+                  let bytes = CFDataCreateMutable(nil, 0),
+                  let destination = CGImageDestinationCreateWithData(bytes, "public.png" as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(destination, image, nil)
+            guard CGImageDestinationFinalize(destination) else { return nil }
+            if CFDataGetLength(bytes) <= maxBytes { return (bytes as Data, image.width, image.height) }
+            edge = max(1, edge * 3 / 4)
         }
-        if let rawPNG = pairs.first(where: { $0.0 == .png })?.1, rawPNG.count <= maxBytes {
-            let (w, h) = dimensions(for: rawPNG)
-            return (rawPNG, w, h)
-        }
-        let imageData: Data? = pairs.first(where: {
-            $0.0 == .tiff || $0.0.rawValue == "public.jpeg" || $0.0.rawValue == "public.heic" ||
-                $0.0.rawValue == "com.compuserve.gif" || $0.0.rawValue == "org.webmproject.webp"
-        })?.1 ?? {
-            guard let rawURL = pairs.first(where: { $0.0 == .fileURL })?.1,
-                  let str = String(data: rawURL, encoding: .utf8),
-                  let url = URL(string: str), url.isFileURL else { return nil }
-            return try? Data(contentsOf: url)
-        }()
-        guard let raw = imageData else { return nil }
-        let rep = NSBitmapImageRep(data: raw) ?? NSImage(data: raw).flatMap { img in
-            img.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }
-        }
-        guard let bitmap = rep,
-              let png = bitmap.representation(using: .png, properties: [:]),
-              png.count <= maxBytes else { return nil }
-        return (png, bitmap.pixelsWide, bitmap.pixelsHigh)
+        return nil
     }
 
     nonisolated static func shouldSkipClipboardTranslation(text: String, target: TargetLanguageOption) -> Bool {

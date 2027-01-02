@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>SubPulse · 语音与剪贴板</title>
+<meta name="theme-color" content="#f3f6f5">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="SubPulse">
+<link rel="manifest" href="/m/manifest.json">
+<link rel="apple-touch-icon" href="/assets/icon-192.png">
+<link rel="icon" type="image/png" sizes="48x48" href="/assets/favicon-48.png">
+<link rel="stylesheet" href="/m/styles.css">
+</head>
+<body>
+<div class="page">
+  <header class="header">
+    <h1 class="brand">SubPulse</h1>
+    <button type="button" id="manage" class="mini-btn soft">电脑与隐私</button>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="功能切换">
+    <button class="tab active" id="tabInput" role="tab" aria-selected="true" type="button">语音输入</button>
+    <button class="tab" id="tabClip" role="tab" aria-selected="false" type="button">剪贴板</button>
+  </nav>
+
+  <section class="conn-card" id="connCard" role="button" tabindex="0" aria-label="刷新局域网连接">
+    <div class="conn-label">Mac · 局域网自动连接</div>
+    <div class="conn-host" id="connHost">正在查找电脑…</div>
+    <div class="conn-state-row">
+      <span class="conn-dot warn" id="connDot"></span>
+      <span class="conn-state" id="connState">正在自动查找局域网电脑…</span>
+    </div>
+    <div id="metrics" aria-live="off"></div>
+  </section>
+
+  <!-- 语音输入 Tab（1:1 对齐 Android UI） -->
+  <main class="zone input-zone active" id="zoneInput">
+    <div class="status-card">
+      <div class="pulse-bars idle" id="pulseBars" aria-hidden="true">
+        <span></span><span></span><span></span><span></span><span></span>
+      </div>
+      <div class="status-title" id="statusTitle">按住下方按钮说话</div>
+      <div class="status-detail" id="statusDetail">左滑取消 · 右滑回车 · 上滑锁定</div>
+      <div id="retryRow" hidden>
+        <button type="button" class="capsule" id="retryAudio">仅重试语音</button>
+        <button type="button" class="capsule" id="discardAudio">丢弃</button>
+      </div>
+    </div>
+
+    <div class="spacer-top"></div>
+
+    <div class="capsule-row" id="capsuleRow">
+      <button class="capsule" id="clipPill" type="button" aria-pressed="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="5" y="5.5" width="14" height="15.5" rx="2.8"></rect>
+          <rect x="8.2" y="2.8" width="7.6" height="4.2" rx="1.6" fill="currentColor" fill-opacity="0.08"></rect>
+          <line x1="8.5" y1="12" x2="15.5" y2="12"></line>
+          <line x1="8.5" y1="16" x2="13.8" y2="16"></line>
+        </svg>
+        <span>剪贴板</span>
+        <i class="capsule-dot"></i>
+      </button>
+      <button class="capsule" id="translatePill" type="button" aria-pressed="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9.5"></circle>
+          <line x1="2.5" y1="12" x2="21.5" y2="12"></line>
+          <ellipse cx="12" cy="12" rx="4.6" ry="9.5"></ellipse>
+        </svg>
+        <span>翻译</span>
+        <i class="capsule-dot"></i>
+      </button>
+    </div>
+
+    <div class="hold-stage" id="holdStage">
+      <div class="hold-pill" id="holdPill">松手输入</div>
+      <div class="lock-badge" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="5" y="11" width="14" height="10" rx="2.5"></rect>
+          <path d="M8 11V8a4 4 0 0 1 7.6-1.7"></path>
+        </svg>
+      </div>
+      <div class="rail">
+        <div class="rail-slot left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+          </svg>
+          <span>取消</span>
+        </div>
+        <div class="rail-chevron left" aria-hidden="true">
+          <svg width="10" height="14" viewBox="0 0 10 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7.5 2L2.5 7l5 5"></path>
+          </svg>
+        </div>
+        <div class="rail-chevron right" aria-hidden="true">
+          <svg width="10" height="14" viewBox="0 0 10 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.5 2l5 5-5 5"></path>
+          </svg>
+        </div>
+        <div class="rail-slot right">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M19 6v7H5"></path>
+            <path d="M9.5 8.5L5 13l4.5 4.5"></path>
+          </svg>
+          <span>回车</span>
+        </div>
+      </div>
+      <div class="mic-ring" id="micRing"></div>
+      <button class="mic-puck" id="micPuck" type="button" aria-label="按住说话，左滑取消，右滑回车，上滑锁定免按住">
+        <svg class="puck-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="9" y="3" width="6" height="11" rx="3"></rect>
+          <path d="M5.5 11a6.5 6.5 0 0 0 13 0"></path>
+          <line x1="12" y1="17.5" x2="12" y2="21"></line>
+          <line x1="8.5" y1="21" x2="15.5" y2="21"></line>
+        </svg>
+        <div class="puck-eq" id="puckEq" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+      </button>
+    </div>
+
+    <div class="locked-controls" id="lockedControls">
+      <button class="circle-col side-white" id="lockCancelBtn" type="button">
+        <span class="circle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+            <line x1="6.5" y1="6.5" x2="17.5" y2="17.5"></line>
+            <line x1="17.5" y1="6.5" x2="6.5" y2="17.5"></line>
+          </svg>
+        </span>
+        <span class="circle-label">取消</span>
+      </button>
+      <button class="circle-col primary" id="lockSendBtn" type="button">
+        <span class="circle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12.5l4.6 4.6L19 7.4"></path>
+          </svg>
+        </span>
+        <span class="circle-label">完成输入</span>
+      </button>
+      <button class="circle-col side-soft" id="lockReturnBtn" type="button">
+        <span class="circle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M19 6v7H5"></path>
+            <path d="M9.5 8.5L5 13l4.5 4.5"></path>
+          </svg>
+        </span>
+        <span class="circle-label">并回车</span>
+      </button>
+    </div>
+
+    <div class="hold-hint" id="holdHint">按住说话 · 左滑取消 · 右滑回车 · 上滑锁定</div>
+
+    <div class="remote-keys" id="remoteKeys">
+      <button class="circle-col key" data-key="undo" type="button">
+        <span class="circle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 10h9a5 5 0 1 1 0 10h-2"></path>
+            <path d="M9 6l-4 4 4 4"></path>
+          </svg>
+        </span>
+        <span class="circle-label">撤回</span>
+      </button>
+      <button class="circle-col key" data-key="backspace" type="button">
+        <span class="circle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3.5 12l4.8-6h11.2a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H8.3L3.5 12z"></path>
+            <line x1="11.5" y1="9.5" x2="16.5" y2="14.5"></line>
+            <line x1="16.5" y1="9.5" x2="11.5" y2="14.5"></line>
+          </svg>
+        </span>
+        <span class="circle-label">退格</span>
+      </button>
+      <button class="circle-col key" data-key="return" type="button">
+        <span class="circle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M19 6v7H5"></path>
+            <path d="M9.5 8.5L5 13l4.5 4.5"></path>
+          </svg>
+        </span>
+        <span class="circle-label">回车</span>
+      </button>
+    </div>
+
+    <div class="spacer-bottom"></div>
+    <div class="input-guide">光标在输入框内直接输入 · 不在输入框内自动复制剪贴板</div>
+  </main>
+
+  <!-- 剪贴板 Tab（1:1 对齐 Android UI） -->
+  <section class="zone clip-zone" id="zoneClip">
+    <div class="clip-header">
+      <div class="clip-meta" id="clipMeta">共 0 条 · 电脑 ↔ 手机</div>
+      <button class="mini-btn primary" id="pushClipBtn" type="button">发电脑</button>
+      <button class="mini-btn soft" id="refreshClipBtn" type="button">刷新</button>
+      <button class="mini-btn soft" id="clearClipBtn" type="button">清空</button>
+    </div>
+    <div id="clipProgress" role="status"></div>
+    <div class="clip-list" id="clipList"></div>
+  </section>
+</div>
+
+<!-- 发电脑粘贴弹窗（iOS 剪贴板兜底 + 支持选图） -->
+<div class="sheet-backdrop" id="pushSheet">
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+    <h3 id="sheetTitle">发送到电脑剪贴板</h3>
+    <textarea id="pushText" placeholder="在此粘贴要发送到电脑的文本…"></textarea>
+    <input type="file" id="pushImgInput" accept="image/*" hidden>
+    <div class="sheet-actions">
+      <button class="mini-btn soft" id="pickImgBtn" type="button">发图片</button>
+      <div class="spacer"></div>
+      <button class="mini-btn soft" id="sheetCancel" type="button">取消</button>
+      <button class="mini-btn primary" id="sheetSend" type="button">发送</button>
+    </div>
+  </div>
+</div>
+
+<dialog id="preferences">
+  <header class="header"><strong>电脑与隐私</strong><button id="closePrefs" class="mini-btn soft">完成</button></header>
+  <label>局域网电脑<select id="macList" aria-label="选择电脑"></select></label>
+  <button class="mini-btn primary" id="useMac">连接所选电脑</button>
+  <label>网页本地历史<select id="retention">
+    <option value="0">不保存到本机</option><option value="3600">保留 1 小时</option>
+    <option value="86400">保留 1 天</option><option value="604800">保留 7 天</option>
+  </select></label>
+  <label><input id="clearOnExit" type="checkbox"> 断开连接后清除本机记录</label>
+  <p>只缓存当前电脑的文字和图片信息，图片按需读取。重新连接后会从电脑获取最近记录。</p>
+  <button class="mini-btn soft" id="purge">清除当前浏览器的本地记录</button>
+</dialog>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="/m/app.js"></script>
+</body>
+</html>
