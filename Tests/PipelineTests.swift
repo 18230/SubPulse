@@ -561,10 +561,30 @@ struct PipelineTests {
             }
             return true
         }, restoreDelayMs: 60)
+        var stopAfterFirst = false
+        imgPaster.testUnicode = { event in
+            if stopAfterFirst && sequenceLog.count > 1 { return false }
+            var units = [UniChar](repeating: 0, count: 16)
+            var length = 0
+            event.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &length, unicodeString: &units)
+            sequenceLog.append("KEYS:" + String(decoding: units.prefix(length), as: UTF16.self))
+            return true
+        }
         precondition(imgPaster.pasteImageThenText(image: capturedSnap, text: "看看这张图", delayMs: 0))
-        precondition(sequenceLog == ["IMAGE", "TEXT:看看这张图"])
+        precondition(sequenceLog == ["IMAGE", "KEYS:看看这张图"])
         try await Task.sleep(for: .milliseconds(120))
         precondition(comboPasteBoard.pasteboardItems?.first?.data(forType: .png) == fakePng)
+        let longText = ClipboardTracker.combine(speech: "中文 English！", clipboard: String(repeating: "👩‍💻你好，abc\n", count: 100))
+        sequenceLog.removeAll()
+        precondition(imgPaster.pasteImageThenText(image: capturedSnap, text: longText, delayMs: 0))
+        precondition(sequenceLog.first == "IMAGE" && sequenceLog.dropFirst().allSatisfy { $0.hasPrefix("KEYS:") })
+        precondition(sequenceLog.dropFirst().map { $0.dropFirst(5) }.joined() == longText)
+        sequenceLog.removeAll()
+        stopAfterFirst = true
+        precondition(!imgPaster.pasteImageThenText(image: capturedSnap, text: longText, delayMs: 0))
+        precondition(sequenceLog.count == 2 && sequenceLog.last!.hasPrefix("KEYS:"))
+        precondition(comboPasteBoard.pasteboardItems?.first?.data(forType: .png) == fakePng)
+        print("PASS: Unicode keyboard events, multiline quotes, emoji and no replay after partial input")
         // Reverse clipboard sync helpers: translation skip rules, onUserCopy callback, and PNG conversion.
         precondition(ClipboardTracker.shouldSkipClipboardTranslation(text: "https://github.com/18230/SubPulse", target: .simplifiedChinese))
         precondition(ClipboardTracker.shouldSkipClipboardTranslation(text: "123456", target: .english))

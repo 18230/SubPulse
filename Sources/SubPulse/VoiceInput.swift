@@ -148,6 +148,7 @@ final class VoiceInput {
     private var pendingImagePaste: Task<Bool, Never>?
     private var dictationTarget: AXUIElement?
     #if PIPELINE_TESTS
+    var testUnicode: ((CGEvent) -> Bool)?
     var testReturn: (() -> Bool)?
     #endif
     private(set) var lastDiagnostic: Diagnostic?
@@ -217,7 +218,26 @@ final class VoiceInput {
                 charCount: text.count
             )
         } else {
-            outcome = insertAtFocus(text, preferPasteOverride: preserveNewlines)
+            let front = NSWorkspace.shared.frontmostApplication
+            outcome = insertAtFocus(text, dictating: true)
+            // WeChat can hide its focused element. Keep automatic Return disabled for this unverified target.
+            if outcome == nil, let front, front.bundleIdentifier == "com.tencent.xinWeChat",
+               lastDiagnostic?.appBundleID == front.bundleIdentifier,
+               lastDiagnostic?.reason == "no_focused_element",
+               front.isActive {
+                let method = sendDictation(text, pid: front.processIdentifier, weChat: true)
+                if let method {
+                    lastTarget = nil // No verified target for automatic Return.
+                    lastInserted = nil
+                    lastChange = nil
+                    buffer = ""
+                    lastDiagnostic = Diagnostic(
+                        result: .inserted, method: method, reason: "wechat_dictation_unverified",
+                        appBundleID: "com.tencent.xinWeChat", role: "", trusted: true, charCount: text.count
+                    )
+                    return .inserted
+                }
+            }
         }
         if let result = outcome {
             lastChange = nil
@@ -334,6 +354,7 @@ final class VoiceInput {
             )
             return .copied
         }
+        let front = NSWorkspace.shared.frontmostApplication
         switch inspectFocus() {
         case .protected(let bundleID, let role):
             lastDiagnostic = Diagnostic(
@@ -341,7 +362,20 @@ final class VoiceInput {
                 appBundleID: bundleID, role: role, trusted: true, charCount: text.count
             )
             return .protected
-        case .unavailable(_, let bundleID, let role):
+        case .unavailable(let reason, let bundleID, let role):
+            if reason == "no_focused_element", bundleID == "com.tencent.xinWeChat",
+               let front, front.bundleIdentifier == bundleID, front.isActive,
+               pasteImageThenText(image: image, text: text, delayMs: 500, weChatPID: front.processIdentifier) {
+                lastTarget = nil
+                lastInserted = nil
+                lastChange = nil
+                buffer = ""
+                lastDiagnostic = Diagnostic(
+                    result: .inserted, method: .paste, reason: "wechat_image_paste_unverified",
+                    appBundleID: bundleID, role: role, trusted: true, charCount: text.count
+                )
+                return .inserted
+            }
             lastDiagnostic = Diagnostic(
                 result: .copied, method: nil, reason: "image_combo_not_editable",
                 appBundleID: bundleID, role: role, trusted: true, charCount: text.count
@@ -375,7 +409,10 @@ final class VoiceInput {
         }
     }
 
-    func pasteImageThenText(image: PasteboardSnapshot, text: String, delayMs: Int = VoiceInput.imagePasteGapMs, target: AXUIElement? = nil) -> Bool {
+    func pasteImageThenText(image: PasteboardSnapshot, text: String, delayMs: Int = VoiceInput.imagePasteGapMs, target: AXUIElement? = nil, weChatPID: pid_t? = nil) -> Bool {
+        var pid = weChatPID ?? 0
+        if let target, AXUIElementGetPid(target, &pid) != .success { return false }
+        if pid != 0, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return false }
         pendingImagePaste?.cancel()
         pendingImagePaste = nil
         let snapshot: PasteboardSnapshot
@@ -392,13 +429,13 @@ final class VoiceInput {
         image.restore(to: board)
         let afterImage = board.changeCount
         onInternalBoardWrite?(afterImage)
-        guard pasteAction?(board) ?? postCommandV() else {
+        guard pasteAction?(board) ?? postCommandV(weChatPID: weChatPID) else {
             snapshot.restore(to: board)
             onInternalBoardWrite?(board.changeCount)
             return false
         }
         if delayMs <= 0 {
-            return pasteTextAfterImage(text: text, snapshot: snapshot, expectedAfterImage: afterImage)
+            return pasteTextAfterImage(text: text, snapshot: snapshot, expectedAfterImage: afterImage, pid: pid, weChatPID: weChatPID)
         }
         let task = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(delayMs)) }
@@ -415,44 +452,17 @@ final class VoiceInput {
                     return false
                 }
             }
-            return self.pasteTextAfterImage(text: text, snapshot: snapshot, expectedAfterImage: afterImage)
+            return self.pasteTextAfterImage(text: text, snapshot: snapshot, expectedAfterImage: afterImage, pid: pid, weChatPID: weChatPID)
         }
         pendingImagePaste = task
         return true
     }
 
-    private func pasteTextAfterImage(text: String, snapshot: PasteboardSnapshot, expectedAfterImage: Int) -> Bool {
+    private func pasteTextAfterImage(text: String, snapshot: PasteboardSnapshot, expectedAfterImage: Int, pid: pid_t, weChatPID: pid_t?) -> Bool {
         guard board.changeCount == expectedAfterImage else { return false }
-        let item = NSPasteboardItem()
-        item.setString(text, forType: .string)
-        item.setData(Data(), forType: Self.transientType)
-        item.setData(Data(), forType: Self.autoGeneratedType)
-        board.clearContents()
-        guard board.writeObjects([item]) else {
-            snapshot.restore(to: board)
-            onInternalBoardWrite?(board.changeCount)
-            return false
-        }
-        let expected = board.changeCount
-        onInternalBoardWrite?(expected)
-        guard pasteAction?(board) ?? postCommandV() else {
-            snapshot.restore(to: board)
-            onInternalBoardWrite?(board.changeCount)
-            return false
-        }
-        let delay = restoreDelayMs
-        let restoreTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(delay)) }
-            catch { return }
-            guard let self, let pending = self.pendingRestore, pending.expectedChange == expected else { return }
-            self.pendingRestore = nil
-            if self.board.changeCount == expected {
-                pending.snapshot.restore(to: self.board)
-                self.onInternalBoardWrite?(self.board.changeCount)
-            }
-        }
-        pendingRestore = (snapshot, expected, restoreTask)
-        return true
+        snapshot.restore(to: board)
+        onInternalBoardWrite?(board.changeCount)
+        return sendDictation(text, pid: pid, weChat: weChatPID != nil) != nil
     }
 
     private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -638,7 +648,7 @@ final class VoiceInput {
         return false
     }
 
-    private func insertAtFocus(_ text: String, preferPasteOverride: Bool = false) -> Result? {
+    private func insertAtFocus(_ text: String, preferPasteOverride: Bool = false, dictating: Bool = false) -> Result? {
         guard Self.trusted else {
             lastDiagnostic = Diagnostic(
                 result: .copied, method: nil, reason: "ax_not_trusted",
@@ -662,6 +672,25 @@ final class VoiceInput {
             return nil
         case .editable(let field, let bundleID, let role, let canSetSelectedText, let preferPaste):
             let payload = prefixSeparator(for: field, nextText: text) + text
+            if dictating {
+                var pid: pid_t = 0
+                let multilineTerminal = Self.terminalBundleIDs.contains(bundleID) && payload.contains("\n")
+                if AXUIElementGetPid(field, &pid) == .success, isStillFocused(field),
+                   let method = sendDictation(payload, pid: pid, pasteOnly: multilineTerminal) {
+                    lastTarget = field
+                    lastInserted = text.last
+                    lastDiagnostic = Diagnostic(
+                        result: .inserted, method: method, reason: "dictation_dispatched",
+                        appBundleID: bundleID, role: role, trusted: true, charCount: text.count
+                    )
+                    return .inserted
+                }
+                lastDiagnostic = Diagnostic(
+                    result: .copied, method: nil, reason: "insert_failed",
+                    appBundleID: bundleID, role: role, trusted: true, charCount: text.count
+                )
+                return nil
+            }
             if !preferPasteOverride, !preferPaste, canSetSelectedText, isStillFocused(field),
                AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, payload as CFString) == .success {
                 lastTarget = field
@@ -692,7 +721,7 @@ final class VoiceInput {
                     )
                     return .inserted
                 }
-                if typeUnicode(payload) {
+                if typeUnicode(payload) == .sent {
                     lastTarget = field
                     lastInserted = text.last
                     lastDiagnostic = Diagnostic(
@@ -710,7 +739,7 @@ final class VoiceInput {
         }
     }
 
-    func pasteWithRestore(_ payload: String) -> Bool {
+    func pasteWithRestore(_ payload: String, weChatPID: pid_t? = nil) -> Bool {
         // Reuse the pre-dictation snapshot when consecutive sentences paste before the timer fires.
         let snapshot: PasteboardSnapshot
         if let pending = pendingRestore, board.changeCount == pending.expectedChange {
@@ -734,7 +763,7 @@ final class VoiceInput {
         }
         let expected = board.changeCount
         onInternalBoardWrite?(expected)
-        guard pasteAction?(board) ?? postCommandV() else {
+        guard pasteAction?(board) ?? postCommandV(weChatPID: weChatPID) else {
             snapshot.restore(to: board)
             onInternalBoardWrite?(board.changeCount)
             return false
@@ -862,7 +891,7 @@ final class VoiceInput {
         return false
     }
 
-    private func postCommandV() -> Bool {
+    private func postCommandV(weChatPID: pid_t? = nil) -> Bool {
         let source = CGEventSource(stateID: .privateState)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: Self.keyCodeV, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: Self.keyCodeV, keyDown: false) else {
@@ -870,12 +899,42 @@ final class VoiceInput {
         }
         down.flags = .maskCommand
         up.flags = .maskCommand
+        if let weChatPID {
+            guard let front = NSWorkspace.shared.frontmostApplication,
+                  front.processIdentifier == weChatPID, front.bundleIdentifier == "com.tencent.xinWeChat" else { return false }
+            // Deliver the full shortcut through the same HID stream as regular paste.
+            guard let commandDown = CGEvent(keyboardEventSource: source, virtualKey: 55, keyDown: true),
+                  let commandUp = CGEvent(keyboardEventSource: source, virtualKey: 55, keyDown: false) else { return false }
+            commandDown.flags = .maskCommand
+            commandUp.flags = []
+            commandDown.post(tap: .cghidEventTap)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            commandUp.post(tap: .cghidEventTap)
+            return true
+        }
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return true
     }
 
-    private func typeUnicode(_ payload: String) -> Bool {
+    private func sendDictation(_ text: String, pid: pid_t, weChat: Bool = false, pasteOnly: Bool = false) -> InsertionMethod? {
+        if !pasteOnly {
+            switch typeUnicode(text, pid: pid) {
+            case .sent: return .unicode
+            case .interrupted: return nil // Never replay a partially posted string.
+            case .unavailable: break
+            }
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              pasteWithRestore(text, weChatPID: weChat ? pid : nil) else { return nil }
+        return .paste
+    }
+
+    private enum KeyboardResult { case sent, unavailable, interrupted }
+
+    private func typeUnicode(_ payload: String, pid: pid_t? = nil) -> KeyboardResult {
+        var failure = KeyboardResult.unavailable
         let source = CGEventSource(stateID: .privateState)
         var chunk: [UniChar] = []
         func flushChunk() -> Bool {
@@ -884,23 +943,38 @@ final class VoiceInput {
                   let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
                 return false
             }
+            down.flags = []
+            up.flags = []
             chunk.withUnsafeBufferPointer { ptr in
                 guard let base = ptr.baseAddress else { return }
                 down.keyboardSetUnicodeString(stringLength: ptr.count, unicodeString: base)
                 up.keyboardSetUnicodeString(stringLength: ptr.count, unicodeString: base)
             }
+            #if PIPELINE_TESTS
+            if let testUnicode {
+                guard testUnicode(down) else { return false }
+                failure = .interrupted
+                chunk.removeAll(keepingCapacity: true)
+                return true
+            }
+            #endif
+            if let pid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+                failure = .interrupted
+                return false
+            }
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
+            failure = .interrupted
             chunk.removeAll(keepingCapacity: true)
             return true
         }
         for char in payload {
             let units = Array(char.utf16)
             if !chunk.isEmpty && chunk.count + units.count > 16 {
-                if !flushChunk() { return false }
+                if !flushChunk() { return failure }
             }
             chunk.append(contentsOf: units)
         }
-        return flushChunk()
+        return flushChunk() ? .sent : failure
     }
 }
