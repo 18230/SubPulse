@@ -8,6 +8,18 @@ import { spawnSync } from "node:child_process";
 
 const read = file => readFileSync(new URL("../website/" + file, import.meta.url), "utf8");
 
+test("mobile responses enforce CSP and allow blob image previews", async () => {
+  const { default: worker } = await import("data:text/javascript;base64," + Buffer.from(read("worker.js")).toString("base64"));
+  for (const path of ["/m/", "/m/index.html"]) {
+    const page = await worker.fetch(new Request("https://local"+path), {ASSETS:{fetch:async()=>new Response("test")}});
+    const policy = page.headers.get("Content-Security-Policy");
+    assert.match(policy, /script-src 'self';/);
+    assert.match(policy, /img-src [^;]*blob:/);
+    assert.match(policy, /frame-ancestors 'none'/);
+    assert.doesNotMatch(policy, /unsafe-inline|unsafe-eval/);
+  }
+});
+
 test("room keeps sleeping Mac reachable and exchanges offers and answers", async () => {
   const { LanRoom } = await import("data:text/javascript;base64," + Buffer.from(read("worker.js")).toString("base64"));
   const room = new LanRoom({});
@@ -15,14 +27,15 @@ test("room keeps sleeping Mac reachable and exchanges offers and answers", async
     data && {method: "POST", body: JSON.stringify(data)}))).json();
   const macId = "a".repeat(24), reqId = "b".repeat(24);
   const sdp = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
-  const beat = answers => call("mac/heartbeat", {macId, answers});
+  const beat = answers => call("mac/heartbeat", {macId, answers, name:"Private host"});
   assert.equal((await beat([])).adaptive, true);
   room.prune(Date.now() + 25000);
-  assert.equal((await call("peers")).peers.length, 1);
+  assert.deepEqual((await call("peers")).peers, [{macId, name:"Mac · AAAAAA"}]);
   const waiter = call("mac/heartbeat", {macId, waitMs:2000});
   await new Promise(resolve => setTimeout(resolve,10));
-  assert.ok((await call("connect", {macId, reqId, deviceId:"c".repeat(64), offerSdp:sdp})).ok);
+  assert.ok((await call("connect", {macId, reqId, manual:true, deviceId:"c".repeat(64), offerSdp:sdp})).ok);
   assert.equal((await waiter).offers[0].reqId, reqId);
+  assert.equal((await waiter).offers[0].manual, true);
   assert.deepEqual((await beat([])).offers, []);
   // Discard the first offer response and simulate a lease timeout.
   room.offers.get(reqId).sentAt -= 5000;
@@ -47,7 +60,29 @@ test("browser caps audio, throttles upload and retries without return or snapsho
     const app = read("public/m/app.js").replace(/  connectLan\(false\);\s*\}\)\(\);\s*$/, `
       (async () => {
         const check = (ok, reason) => { if (!ok) throw Error(reason); };
+        let losses = 0;
+        pc = {connectionState:"disconnected", close(){}};
+        monitorConnection(pc, () => losses++);
+        pc.onconnectionstatechange();
+        check(losses === 0 && disconnectTimer !== null, "premature teardown");
+        pc.connectionState = "connected";
+        pc.onconnectionstatechange();
+        check(disconnectTimer === null, "stale timer");
+        pc.connectionState = "disconnected";
+        pc.onconnectionstatechange();
+        await new Promise(r => setTimeout(r, DISCONNECT_GRACE_MS+20));
+        check(losses === 1, "disconnect timeout");
+        pc.connectionState = "failed";
+        pc.onconnectionstatechange();
+        check(losses === 2, "terminal failure");
+        closePC();
         currentMac = "a".repeat(24);
+        handleControlMessage(JSON.stringify({type:"auth",state:"denied",reason:"busy"}));
+        check(authState==="paused" && connState.textContent.includes("已满"), "queue full");
+        handleControlMessage(JSON.stringify({type:"auth",state:"denied",reason:"expired"}));
+        check(authState==="paused" && connState.textContent.includes("过期"), "expired");
+        handleControlMessage(JSON.stringify({type:"auth",state:"denied",reason:"cooldown"}));
+        check(authState==="denied", "cooldown");
         const oldKey = historyKey(currentMac);
         retention.value = "3600";
         clips = [{id:1,text:"device A"}];
@@ -76,7 +111,9 @@ test("browser caps audio, throttles upload and retries without return or snapsho
         check(!clips.length, "empty update");
         ctrl = {readyState:"open",send:()=>{throw Error("full")},close(){}};
         clipV2 = true;
-        await pushString("test",ctrl);
+        await pushString("🙂".repeat(16001), ctrl);
+        check(!pendingPush && toastEl.textContent.includes("16000"), "oversize text");
+        await pushString("🙂".repeat(16000),ctrl);
         check(!pendingPush && toastEl.textContent.includes("中断"), "false send success");
         closePC();
         const sent = [];
@@ -114,7 +151,7 @@ test("browser caps audio, throttles upload and retries without return or snapsho
       .replace('<script src="/m/app.js"></script>', () => "<script>" + app + "</script>");
     writeFileSync(page, html);
     const result = spawnSync(process.env.CHROME_BIN, ["--headless", "--disable-background-networking",
-      "--user-data-dir=" + dir, "--virtual-time-budget=2000", "--dump-dom", "file://" + page],
+      "--user-data-dir=" + dir, "--virtual-time-budget=8000", "--dump-dom", "file://" + page],
       { encoding:"utf8", timeout:15000 });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /<body>BROWSER_PASS/, result.stderr + result.stdout.slice(0,600));

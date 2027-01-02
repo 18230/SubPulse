@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { LanRoom } from "../website/worker.js";
+import worker, { LanRoom } from "../website/worker.js";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const build = path.join(root, ".build/stress");
 const temp = fs.mkdtempSync(path.join(build,"qa-"));
@@ -37,7 +37,16 @@ const exercise = `
       }
     };
     try {
-      await wait(()=>authState==="trusted" && !connectingInFlight,"initial");
+      await wait(()=>authState==="denied" && !connectingInFlight,"initial refusal");
+      if (macName !== discoveryName(currentMac)) throw Error("private name before approval");
+      await connectLan(false);
+      await wait(()=>authState==="denied" && !connectingInFlight,"automatic retry cooldown");
+      await connectLan(true);
+      await wait(()=>authState==="trusted" && !connectingInFlight,"manual reapplication");
+      await report("PASS denial, automatic cooldown, manual reapplication");
+      if (!macName || macName === discoveryName(currentMac)) throw Error("trusted name missing");
+      await pushString("🙂".repeat(16000),ctrl);
+      await wait(()=>!pendingPush && clips[0]?.text==="🙂".repeat(16000),"Unicode limit");
       await pushString("force-failure",ctrl);
       await wait(()=>!pendingPush,"negative ack");
       if (!toastEl.textContent.includes("无法写入")) throw Error("false positive");
@@ -102,7 +111,13 @@ const server=http.createServer(async(req,res)=>{
     const r=await room.fetch(new Request(url+req.url,{method:req.method,body:body.length?body:undefined}));
     res.writeHead(r.status,{"content-type":"application/json"}); res.end(await r.text());return;
   }
-  if(req.url==="/m/"){res.setHeader("Content-Type","text/html; charset=utf-8");res.end(fs.readFileSync(root+"website/public/m/index.html"));return}
+  if(req.url==="/m/"){
+    const page=await worker.fetch(new Request(url+req.url), {
+      ASSETS:{fetch:async()=>new Response(fs.readFileSync(root+"website/public/m/index.html"))}
+    });
+    res.writeHead(page.status,Object.fromEntries(page.headers));
+    res.end(await page.text());return;
+  }
   if(req.url==="/m/app.js"){res.setHeader("Content-Type","text/javascript");res.end(app);return}
   if(req.url==="/m/styles.css"){res.setHeader("Content-Type","text/css");res.end(fs.readFileSync(root+"website/public/m/styles.css"));return}
   res.writeHead(404);res.end();
@@ -124,7 +139,7 @@ for line in sys.stdin: pass
 fs.writeFileSync(temp+"/subpulse-webrtc",`#!/bin/sh
 exec "${build}/bridge" -pairing-dir "${temp}" -signal-url "${url}" "$@"
 `,{mode:0o700});
-driver=spawn(build+"/harness",[],{cwd:temp,stdio:"inherit",env:{...process.env,SUBPULSE_PAIRING_DIR:temp,SUBPULSE_TEST_RUNTIME:temp,SUBPULSE_ENABLE_WEBRTC:"1"}});
+driver=spawn(build+"/harness",[],{cwd:temp,stdio:"inherit",env:{...process.env,SUBPULSE_PAIRING_DIR:temp,SUBPULSE_TEST_RUNTIME:temp,SUBPULSE_ENABLE_WEBRTC:"1",SUBPULSE_TEST_REAPPLY:"1"}});
 driver.on("exit",code=>{if(!done){console.error("driver exited",code);finish(false)}});
 setTimeout(()=>{
   chrome=spawn(process.env.CHROME_BIN||"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",[

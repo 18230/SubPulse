@@ -7,7 +7,7 @@ if [[ scripts/dictation_sounds.swift -nt .build/dictation_sounds.txt ]]; then
 fi
 swiftc -D PIPELINE_TESTS -swift-version 6 -target arm64-apple-macos14.0 -parse-as-library \
   -framework CoreAudio -framework AudioToolbox \
-  Sources/SubPulse/{Models,MobileBridge,VoiceInput,DictationExtras,ModelDownload,VoiceDetector,Dictation,DictationText,SpeechPipeline,SettingsStore,AudioCaptureService,ASRBridge,TranslationService,GlobalHotkeyMonitor,SubtitleCoordinator}.swift \
+  Sources/SubPulse/{Models,MobileBridge,VoiceInput,DictationExtras,ModelDownload,VoiceDetector,Dictation,DictationText,SpeechPipeline,TranslationKeyStore,SettingsStore,AudioCaptureService,ASRBridge,TranslationService,GlobalHotkeyMonitor,SubtitleCoordinator}.swift \
   Tests/PipelineTests.swift -o .build/PipelineTests
 if [[ "${1:-}" == "--demo" && -z "${SUBPULSE_TEST_MODEL:-}" ]]; then
   export SUBPULSE_TEST_MODEL="$(defaults read com.subpulse.mac model 2>/dev/null || true)"

@@ -323,6 +323,7 @@ final class SubtitleCoordinator: ObservableObject {
     @Published private(set) var mobileOnline = false
     @Published var selectedSettingsTab = 0
     @Published private(set) var mobileReady = false
+    @Published private(set) var webDiscoveryName = ""
     @Published private(set) var pendingDevices: [MobileBridge.Device] = []
     @Published private(set) var trustedDevices: [MobileBridge.Device] = []
     var onDeviceRequest: (() -> Void)?
@@ -580,6 +581,7 @@ final class SubtitleCoordinator: ObservableObject {
                 if settings.translationBackend == .localHyMT { asrBridge?.prepareDictation() }
                 let server = MobileBridge()
                 mobile = server
+                server.onDiscoveryName = { [weak self] name in self?.webDiscoveryName = name }
                 server.onDevices = { [weak self] requests, trusted in
                     guard let self else { return }
                     let showRequest = self.pendingDevices.isEmpty && !requests.isEmpty
@@ -846,6 +848,7 @@ final class SubtitleCoordinator: ObservableObject {
         mobile = nil
         boundHost = nil
         mobileReady = false
+        webDiscoveryName = ""
         pendingDevices.removeAll()
         trustedDevices.removeAll()
         mobileMode = false
@@ -1980,7 +1983,7 @@ final class SubtitleCoordinator: ObservableObject {
         switch item {
         case .text(let raw):
             guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            let text = raw.count > 16_000 ? String(raw.prefix(16_000)) + "…" : raw
+            let text = ClipboardText.preview(raw)
             let target = settings.targetLanguage
             if settings.translateSyncedClipboard,
                settings.translationBackend == .localHyMT,
@@ -2010,8 +2013,8 @@ final class SubtitleCoordinator: ObservableObject {
     }
 
     private func handlePhoneClipboardText(id: Int64, raw: String, skipTranslation: Bool = false, receipt: MobileBridge.Receipt? = nil) {
-        if receipt != nil && raw.count > 16_000 { receipt?(.failed, nil); return }
-        let text = raw.count > 16_000 ? String(raw.prefix(16_000)) + "…" : raw
+        guard ClipboardText.fits(raw) else { receipt?(.failed, nil); return }
+        let text = raw
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { receipt?(.failed, nil); return }
         let target = settings.targetLanguage
         if !skipTranslation,

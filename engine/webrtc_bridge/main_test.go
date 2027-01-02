@@ -35,6 +35,27 @@ func TestStaleFinish(t *testing.T) {
 	}
 }
 
+func TestAcknowledgedAnswersReleaseSDP(t *testing.T) {
+	b := &Bridge{answersQueue: make([]answerItem, 2, 4)}
+	b.answersQueue[0] = answerItem{"one", "first SDP"}
+	b.answersQueue[1] = answerItem{"two", "second SDP"}
+	sent := len(b.answersQueue)
+	later := answerItem{"three", "in-flight arrival"}
+	b.answersQueue = append(b.answersQueue, later)
+	storage := b.answersQueue
+	b.acknowledgeAnswersLocked(sent)
+	if len(b.answersQueue) != 1 || b.answersQueue[0] != later {
+		t.Fatal("dropped later answer")
+	}
+	if storage[1] != (answerItem{}) || storage[2] != (answerItem{}) {
+		t.Fatal("obsolete SDP retained")
+	}
+	b.acknowledgeAnswersLocked(1)
+	if b.answersQueue != nil || storage[0] != (answerItem{}) {
+		t.Fatal("drained queue retained storage")
+	}
+}
+
 func TestHeartbeatAcknowledgment(t *testing.T) {
 	calls := make(chan []answerItem, 5)
 	responses := []string{"busy", "{", `{"ok":false}`, `{"ok":true}`, `{"ok":true}`}
@@ -96,6 +117,7 @@ func TestDictationChannel(t *testing.T) {
 	client, server := newPC(), newPC()
 	b := &Bridge{allowInput: true, trusted: map[string]DeviceRecord{"test": {}}}
 	p := &peerConn{deviceID: "test", pc: server}
+	b.peers = map[string]*peerConn{"test": p}
 	server.OnDataChannel(func(dc *webrtc.DataChannel) {
 		p.dict = dc
 		b.attachDictation(p, dc)

@@ -59,6 +59,19 @@ private final class MobilePipe: @unchecked Sendable {
     }
 }
 
+// The wire limit counts Unicode scalars, including any truncation marker.
+enum ClipboardText {
+    static let limit = 16_000
+    static func fits(_ value: String) -> Bool {
+        value.unicodeScalars.prefix(limit + 1).count <= limit
+    }
+
+    static func preview(_ value: String) -> String {
+        guard !fits(value) else { return value }
+        return String(value.unicodeScalars.prefix(limit - 1)) + "…"
+    }
+}
+
 @MainActor
 final class MobileBridge {
     private var process: Process?
@@ -71,6 +84,7 @@ final class MobileBridge {
     private var targetLabel = ""
     private var translationEnabled = false
     private(set) var webReady = false
+    var onDiscoveryName: ((String) -> Void)?
     private var webrtcProcess: Process?
     private var webrtcInput: FileHandle?
     private let webrtcWriter = DispatchQueue(label: "com.subpulse.mobile.webrtc.send")
@@ -278,6 +292,9 @@ final class MobileBridge {
         guard webrtcProcess === exited else { return }
         let id = runID
         webReady = false
+        onDiscoveryName?("")
+        webPending.removeAll()
+        emitMergedDevices()
         webrtcProcess = nil
         webrtcInput = nil
         if activeTransport == .web {
@@ -316,6 +333,7 @@ final class MobileBridge {
             }
             else {
                 webReady = true
+                onDiscoveryName?(obj["discoveryName"] as? String ?? "")
                 sendTargetLabel(targetLabel)
                 sendTranslateEnabled(translationEnabled)
                 let child = webrtcProcess
@@ -387,7 +405,7 @@ final class MobileBridge {
                     guard let self, self.webrtcProcess === sender else { return }
                     var reply: [String: Any] = ["type": "reply", "request": request,
                         "ok": result == .inserted || result == .copied, "message": result.rawValue]
-                    reply["translatedText"] = translated
+                    reply["translatedText"] = translated.map(ClipboardText.preview)
                     self.writeWebRTC(reply)
                 }
             }
@@ -477,14 +495,14 @@ final class MobileBridge {
     func sendClipboardText(text: String, original: String? = nil, translated: Bool = false) {
         guard process != nil || webrtcProcess != nil else { return }
         let id = nextClipID()
-        let safeText = text.count > 16_000 ? String(text.prefix(16_000)) + "…" : text
+        let safeText = ClipboardText.preview(text)
         var payload: [String: Any] = [
             "type": "clip", "id": id, "kind": "text",
             "text": safeText, "translated": translated,
             "ts": Int(Date().timeIntervalSince1970)
         ]
         if let original, !original.isEmpty, original != text {
-            payload["original"] = original.count > 16_000 ? String(original.prefix(16_000)) + "…" : original
+            payload["original"] = ClipboardText.preview(original)
         }
         write(payload)
         writeWebRTC(payload)
@@ -507,9 +525,9 @@ final class MobileBridge {
     }
 
     func updateClipboardItem(id: Int64, text: String, original: String, translated: Bool) {
-        guard process != nil, id > 0 else { return }
-        let safeText = text.count > 16_000 ? String(text.prefix(16_000)) + "…" : text
-        let safeOrig = original.count > 16_000 ? String(original.prefix(16_000)) + "…" : original
+        guard id > 0, process != nil || webrtcProcess != nil else { return }
+        let safeText = ClipboardText.preview(text)
+        let safeOrig = ClipboardText.preview(original)
         let payload: [String: Any] = [
             "type": "clip_update",
             "id": id,

@@ -14,12 +14,11 @@ final class MacControl {
     static void request(String pair, String command, Consumer<JSONObject> callback) {
         try {
             Pairing p = new Pairing(pair);
-            OkHttpClient client = p.client(3);
+            OkHttpClient client = p.shortClient(false);
             AtomicBoolean done = new AtomicBoolean();
             WebSocket socket = p.connect(client, "clipboard", new WebSocketListener() {
                 private void finish(JSONObject reply) {
                     if (!done.compareAndSet(false, true)) return;
-                    client.dispatcher().executorService().shutdown();
                     MAIN.post(() -> callback.accept(reply));
                 }
                 @Override public void onOpen(WebSocket ws, Response response) {

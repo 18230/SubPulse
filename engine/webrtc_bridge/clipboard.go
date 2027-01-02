@@ -9,12 +9,28 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pion/webrtc/v4"
 )
 
 // One ordered control channel per peer. Audio runs on its own channel.
 const clipChunk = 24 * 1024
+const maxClipText = 16_000 // Unicode code points
+const maxTextBytes = maxClipText * utf8.UTFMax
+
+func validClipText(s string) bool {
+	return len(s) <= maxTextBytes && utf8.ValidString(s) && utf8.RuneCountInString(s) <= maxClipText
+}
+
+func (b *Bridge) validPNG(data []byte) bool {
+	// Validate the complete stream before reporting success. Serialize only the
+	// memory-intensive decode, never file I/O, Mac receipts or audio processing.
+	b.pngMu.Lock()
+	defer b.pngMu.Unlock()
+	_, err := png.Decode(bytes.NewReader(data))
+	return err == nil
+}
 
 type upload struct {
 	request  string
@@ -33,7 +49,7 @@ func (b *Bridge) beginUpload(p *peerConn, dc *webrtc.DataChannel, req map[string
 	token, _ := req["request"].(string)
 	kind, _ := req["kind"].(string)
 	n, _ := req["bytes"].(float64)
-	if !hex32Re.MatchString(token) || n < 1 || n > maxImageBytes || (kind != "image" && kind != "text") || (kind == "text" && n > 100000) {
+	if !hex32Re.MatchString(token) || n < 1 || n > maxImageBytes || (kind != "image" && kind != "text") || (kind == "text" && n > maxTextBytes) {
 		b.clipError(dc, token, "传输大小无效")
 		return
 	}
@@ -86,12 +102,12 @@ func (b *Bridge) endUpload(p *peerConn, dc *webrtc.DataChannel, req map[string]a
 	}
 	data := u.data
 	u.data = nil
-	b.pushClip(dc, token, u.kind, data)
+	b.pushClip(p, dc, token, u.kind, data)
 }
 
 // An acknowledgement comes from the Mac after paste, copy or translation fallback.
-func (b *Bridge) pushClip(dc *webrtc.DataChannel, token, kind string, data []byte) {
-	if len(data) == 0 || (kind == "text" && len(data) > 100000) {
+func (b *Bridge) pushClip(p *peerConn, dc *webrtc.DataChannel, token, kind string, data []byte) {
+	if len(data) == 0 {
 		b.clipError(dc, token, "内容为空或过长")
 		return
 	}
@@ -102,8 +118,12 @@ func (b *Bridge) pushClip(dc *webrtc.DataChannel, token, kind string, data []byt
 			b.clipError(dc, token, "图片太大或 PNG 无效")
 			return
 		}
-		if _, err = png.Decode(bytes.NewReader(data)); err != nil {
+		if !b.validPNG(data) {
 			b.clipError(dc, token, "图片不完整")
+			return
+		}
+		// Approval may have been revoked while waiting for another decode.
+		if !b.isTrusted(p) {
 			return
 		}
 		item.Bytes = len(data)
@@ -114,6 +134,10 @@ func (b *Bridge) pushClip(dc *webrtc.DataChannel, token, kind string, data []byt
 		}
 	} else {
 		item.Text = string(data)
+		if !validClipText(item.Text) {
+			b.clipError(dc, token, "文字超过 16000 字，请分段发送")
+			return
+		}
 	}
 	reqID := randomHex(16)
 	ch := make(chan map[string]any, 1)
@@ -141,7 +165,7 @@ func (b *Bridge) pushClip(dc *webrtc.DataChannel, token, kind string, data []byt
 			b.clipError(dc, token, msg)
 			return
 		}
-		if text, ok := rep["translatedText"].(string); ok && text != "" && text != item.Text {
+		if text, ok := rep["translatedText"].(string); ok && text != "" && text != item.Text && validClipText(text) {
 			item.Original, item.Text, item.Translated = item.Text, text, true
 		}
 		b.recordClip(item)
@@ -186,7 +210,7 @@ func (b *Bridge) sendImage(p *peerConn, dc *webrtc.DataChannel, id int64) {
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		if !b.isTrusted(p.deviceID) {
+		if !b.isTrusted(p) {
 			return
 		}
 		n, err := f.Read(buf)

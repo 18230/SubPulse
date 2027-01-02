@@ -3,6 +3,8 @@
 
   const $ = (id) => document.getElementById(id);
   const SAMPLE_RATE = 16000;
+  const MAX_CLIP_TEXT = 16000; // Unicode code points
+  const DISCONNECT_GRACE_MS = 5000;
   const CHUNK_BYTES = 32000;
   const MAX_PCM_BYTES = 5 * 60 * SAMPLE_RATE * 2;
   const STORE_DEVICE = "sp-web-device-id";
@@ -78,7 +80,7 @@
   let pc = null;
   let ctrl = null;
   let dict = null;
-  let authState = "idle"; // idle | searching | connecting | pending | trusted | denied | offline | no_lan
+  let authState = "idle"; // idle | searching | connecting | pending | trusted | denied | paused | offline | no_lan
   let macName = "";
   let deviceCode = deviceId.slice(0, 8).toUpperCase();
   let allowInput = true;
@@ -98,7 +100,7 @@
   clearOnExit.checked = readPref("sp-clear") === "1";
   let pinnedClipId = -1;
   let toastTimer = null;
-  let connectTimer = null;
+  let connectTimer = null, disconnectTimer = null;
   let reconnectDelay = 1500, currentMac = readPref("sp-mac") || "", recordingEpoch = 0;
   let retryAudio = null, retryTimer, transfer = 0;
   const retryRow = $("retryRow");
@@ -225,7 +227,13 @@
     list.replaceChildren(new Option("正在查找…", ""));
     try {
       const {peers} = await (await signalFetch("/api/rtc/peers", { cache: "no-store" })).json();
-      list.replaceChildren(...peers.map(p => new Option(p.name + " · " + p.macId.slice(0,6), p.macId, false, p.macId === currentMac)));
+      list.replaceChildren(...peers.map(({macId}) => {
+        const selected = macId === currentMac;
+        const alias = discoveryName(macId);
+        const name = selected && authState === "trusted" && macName !== alias
+          ? macName + " · " + macId.slice(0, 6).toUpperCase() : alias;
+        return new Option(name, macId, false, selected);
+      }));
       if (!peers.length) list.add(new Option("未发现电脑", ""));
     } catch { list.replaceChildren(new Option("无法查找电脑", "")); }
   };
@@ -321,6 +329,9 @@
   }
 
   function closePC() {
+    clearTimeout(disconnectTimer);
+    disconnectTimer = null;
+    if (pc) pc.onconnectionstatechange = null;
     latency = null;
     clipV2 = false;
     controlParts.clear();
@@ -389,6 +400,30 @@
     }
   }
 
+  function discoveryName(id) {
+    return "Mac · " + id.slice(0, 6).toUpperCase();
+  }
+
+  function monitorConnection(peer, lost) {
+    peer.onconnectionstatechange = () => {
+      if (pc !== peer) return;
+      const state = peer.connectionState;
+      if (state === "disconnected") {
+        if (disconnectTimer === null) {
+          disconnectTimer = setTimeout(() => {
+            if (pc !== peer) return;
+            disconnectTimer = null;
+            if (peer.connectionState === "disconnected") lost();
+          }, DISCONNECT_GRACE_MS);
+        }
+        return;
+      }
+      clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+      if (state === "failed" || state === "closed") lost();
+    };
+  }
+
   async function connectLan(manual = false) {
     if (connectingInFlight) { scheduleReconnect(); return; }
     connectingInFlight = true;
@@ -417,7 +452,7 @@
         return;
       }
       currentMac = target.macId;
-      macName = target.name || "Mac";
+      macName = discoveryName(target.macId);
       setConnUI("connecting", macName, "正在建立局域网直连…", "warn");
 
       if (typeof RTCPeerConnection === "undefined") {
@@ -482,18 +517,15 @@
         if (pc === peer && typeof ev.data === "string") handleDictationMessage(ev.data);
       };
 
-      peer.onconnectionstatechange = () => {
-        if (pc !== peer) return;
-        if (peer.connectionState === "failed" || peer.connectionState === "disconnected") {
-          clearTimeout(failTimer);
-          if (!opened) {
-            setConnUI("no_lan", macName, "未在同一局域网，点击重试", "err");
-          } else {
-            setConnUI("offline", macName, "连接断开 · 点击重连", "warn");
-          }
-          closePC();
+      monitorConnection(peer, () => {
+        clearTimeout(failTimer);
+        closePC();
+        if (!opened) {
+          setConnUI("no_lan", macName, "未在同一局域网，点击重试", "err");
+        } else {
+          setConnUI("offline", macName, "连接断开 · 点击重连", "warn");
         }
-      };
+      });
 
       const offer = await peer.createOffer();
       await peer.setLocalDescription(offer);
@@ -512,6 +544,7 @@
           reqId,
           deviceId,
           deviceName,
+          manual,
           offerSdp: localSdp,
         }),
       };
@@ -606,6 +639,7 @@
         break;
       case "auth":
         if (msg.state === "trusted") {
+          if (typeof msg.macName === "string" && msg.macName) macName = msg.macName;
           clipV2 = msg.clipV2 === true;
           try {
             localStorage.setItem("sp-mac", currentMac);
@@ -626,7 +660,11 @@
           updateCapsules();
         } else if (msg.state === "denied") {
           closePC();
-          setConnUI("denied", macName || "Mac", "未授权，点击重新申请", "err");
+          const reason = msg.reason === "busy" ? "电脑待审批设备已满，请稍后点击重试" :
+            msg.reason === "expired" ? "授权申请已过期，点击重新申请" : "未授权，点击重新申请";
+          // Capacity and expiry are temporary. Preserve opted-in local history.
+          const paused = msg.reason === "busy" || msg.reason === "expired";
+          setConnUI(paused ? "paused" : "denied", macName || "Mac", reason, "err");
           updateCapsules();
         }
         break;
@@ -1302,7 +1340,10 @@
 
   function pushString(text, channel) {
     if (!text.trim()) return toast("请先粘贴内容");
-    if (Array.from(text).length > 16000) return toast("文字超过 16000 字，请分段发送");
+    let count = 0;
+    for (const _ of text) {
+      if (++count > MAX_CLIP_TEXT) return toast("文字超过 16000 字，请分段发送");
+    }
     return pushClip("text", new TextEncoder().encode(text), channel);
   }
 
@@ -1404,7 +1445,7 @@
 
   window.addEventListener("online", scheduleReconnect);
   document.addEventListener("visibilitychange", () => {
-    if (authState !== "denied" && document.visibilityState === "visible" && (!ctrl || ctrl.readyState !== "open")) {
+    if (!["denied", "paused"].includes(authState) && document.visibilityState === "visible" && (!ctrl || ctrl.readyState !== "open")) {
       connectLan(false);
     }
   });

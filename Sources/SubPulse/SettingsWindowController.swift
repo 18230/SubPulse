@@ -201,6 +201,9 @@ struct SettingsView: View {
                 }
                 .disabled(coordinator.mobileMode)
                 LabeledContent("网页版") {
+                    if !coordinator.webDiscoveryName.isEmpty {
+                        Text(coordinator.webDiscoveryName).foregroundStyle(.secondary)
+                    }
                     Link("subpulse.geekicool.com/m", destination: URL(string: "https://subpulse.geekicool.com/m/")!)
                 }
                 Toggle("手机服务", isOn: Binding(
@@ -464,6 +467,9 @@ struct SettingsView: View {
                 if settings.translationBackend == .openAICompatible {
                     TextField("Base URL", text: $settings.apiBaseURL, prompt: Text("https://api.siliconflow.cn/v1"))
                     SecureField("API Key", text: $settings.apiKey, prompt: Text("sk-...（本地 Ollama 可留空）"))
+                    if let warning = settings.apiKeyWarning {
+                        Text(warning).font(.caption).foregroundStyle(.orange)
+                    }
                     TextField("模型名称", text: $settings.apiModel, prompt: Text("Qwen/Qwen2.5-7B-Instruct"))
                     Text("自动携带前 2 句作为上下文参考，且不重复输出上文。")
                         .font(.caption)

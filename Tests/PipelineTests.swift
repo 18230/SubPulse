@@ -192,7 +192,42 @@ struct PipelineTests {
         print("PASS: correction guard, model changes, duplicate replies and cancelled input")
     }
 
+    @MainActor static func testTranslationKeyStore() throws {
+        let id = "com.subpulse.tests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: id)!
+        defer { defaults.removePersistentDomain(forName: id) }
+        defaults.set("legacy-fixture", forKey: "apiKey")
+        let failing = TranslationKeyStore(read: { nil }, write: { _ in throw CocoaError(.fileWriteUnknown) })
+        let failed = SettingsStore(defaults: defaults, keyStore: failing)
+        precondition(failed.apiKey == "legacy-fixture" && failed.apiKeyWarning != nil)
+        failed.apiKey = "session-only"
+        precondition(defaults.string(forKey: "apiKey") == "legacy-fixture")
+        let unreadable = TranslationKeyStore(read: { nil }, write: { _ in })
+        precondition(unreadable.restore(from: defaults).warning != nil)
+        precondition(defaults.string(forKey: "apiKey") == "legacy-fixture")
+
+        let live = ProcessInfo.processInfo.environment["SUBPULSE_TEST_KEYCHAIN"] == "1"
+        let store = live ? TranslationKeyStore.keychain(service: id) : TranslationKeyStore.appStore()
+        defer { try? store.write("") }
+        let settings = SettingsStore(defaults: defaults, keyStore: store)
+        precondition(settings.apiKey == "legacy-fixture" && settings.apiKeyWarning == nil)
+        precondition(defaults.object(forKey: "apiKey") == nil)
+        settings.apiKey = "new-fixture"
+        precondition(SettingsStore(defaults: defaults, keyStore: store).apiKey == "new-fixture")
+        precondition(defaults.object(forKey: "apiKey") == nil)
+        settings.apiKey = ""
+        let cleared = try store.read()
+        precondition(cleared == nil && settings.apiKeyWarning == nil)
+        print("PASS: translation credential migration, failure recovery, update and deletion, keychain=\(live)")
+    }
+
     @MainActor static func main() async throws {
+        try testTranslationKeyStore()
+        let limit = String(repeating: "🙂", count: 16_000)
+        precondition(ClipboardText.fits(limit) && !ClipboardText.fits(limit + "字"))
+        precondition(ClipboardText.preview(limit + "字") == String(limit.dropLast()) + "…")
+        precondition(!ClipboardText.fits(String(repeating: "e\u{301}", count: 8_001)))
+        print("PASS: shared clipboard Unicode limits")
         var decoder = MobileDecoder()
         var frames: [[Float]] = []
         let bytes = Data([10, 0, 0, 128])

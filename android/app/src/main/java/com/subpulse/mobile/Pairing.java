@@ -162,7 +162,7 @@ final class Pairing {
     }
 
     // Pin the TLS session to the discovered computer's SHA-256 certificate fingerprint.
-    private boolean matches(X509Certificate certificate) {
+    private static boolean matches(String pin, X509Certificate certificate) {
         try {
             certificate.checkValidity();
             byte[] hash = MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded());
@@ -173,16 +173,40 @@ final class Pairing {
     }
 
     OkHttpClient client() throws GeneralSecurityException {
-        return client(5);
+        // CaptionService owns its dispatcher and cancels it when recording stops.
+        return buildClient(host, pin, 5);
     }
 
-    OkHttpClient client(int connectTimeoutSec) throws GeneralSecurityException {
+    // Only retain the most recent TLS identity. Tokens are sent per socket, never cached.
+    private static String cachedHost, cachedPin;
+    private static OkHttpClient controlClient, imageClient;
+
+    OkHttpClient shortClient(boolean image) throws GeneralSecurityException {
+        OkHttpClient previous = null;
+        OkHttpClient selected;
+        synchronized (Pairing.class) {
+            if (!host.equals(cachedHost) || !pin.equals(cachedPin)) {
+                OkHttpClient next = buildClient(host, pin, 3);
+                previous = controlClient;
+                imageClient = next.newBuilder().connectTimeout(6, TimeUnit.SECONDS).build();
+                controlClient = next;
+                cachedHost = host;
+                cachedPin = pin;
+            }
+            selected = image ? imageClient : controlClient;
+        }
+        // Both timeout variants shared this pool. Leave active sockets and the dispatcher alone.
+        if (previous != null) previous.connectionPool().evictAll();
+        return selected;
+    }
+
+    private static OkHttpClient buildClient(String host, String pin, int connectTimeoutSec) throws GeneralSecurityException {
         X509TrustManager trust = new X509TrustManager() {
             public void checkClientTrusted(X509Certificate[] chain, String auth) throws CertificateException {
                 throw new CertificateException();
             }
             public void checkServerTrusted(X509Certificate[] chain, String auth) throws CertificateException {
-                if (chain == null || chain.length != 1 || !matches(chain[0])) throw new CertificateException("Unpaired host");
+                if (chain == null || chain.length != 1 || !matches(pin, chain[0])) throw new CertificateException("Unpaired host");
             }
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
         };
@@ -190,7 +214,7 @@ final class Pairing {
         context.init(null, new TrustManager[]{trust}, null);
         return new OkHttpClient.Builder().sslSocketFactory(context.getSocketFactory(), trust)
             .hostnameVerifier((hostname, session) -> {
-                try { return host.equals(hostname) && matches((X509Certificate)session.getPeerCertificates()[0]); }
+                try { return host.equals(hostname) && matches(pin, (X509Certificate)session.getPeerCertificates()[0]); }
                 catch (Exception e) { return false; }
             }).proxy(java.net.Proxy.NO_PROXY).followRedirects(false)
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS).readTimeout(5, TimeUnit.SECONDS)

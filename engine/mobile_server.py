@@ -38,10 +38,25 @@ PORT = 49832
 DISCOVERY_PORT = 49833
 DISCOVERY_MAGIC = b"SUBPULSE_DISCOVER_V1"
 MAX_CLIPS = 10
-MAX_CLIP_TEXT = 65536
+MAX_CLIP_TEXT = 16_000  # Unicode code points
 MAX_CLIP_IMAGE_BYTES = 10 * 1024 * 1024
 IMAGE_CHUNK_BYTES = 65536
 MAX_DICTATION_BYTES = 300 * 32000
+
+
+def normalize_clip_fields(req):
+    """Treat JSON null like an omitted field. Text operations still reject blank text."""
+    for field in ("text", "original"):
+        value = req.get(field)
+        if value is None:
+            req[field] = ""
+        elif not isinstance(value, str):
+            return "文本字段类型错误"
+        elif len(value) > MAX_CLIP_TEXT:
+            return "文字超过 16000 字，请分段发送"
+        elif re.search(r"[\ud800-\udfff]", value):
+            return "文本包含无效字符"
+    return None
 
 
 class DiscoveryProtocol(asyncio.DatagramProtocol):
@@ -379,6 +394,11 @@ async def run(host, reset=False, allow_input_default=False):
                     if not isinstance(req, dict):
                         break
                     op = req.get("op")
+                    if op in ("push", "pin", "deliver"):
+                        error = normalize_clip_fields(req)
+                        if error:
+                            await ws.send(json.dumps({"type": op + "_error", "message": error}))
+                            continue
                     if op == "list":
                         try:
                             since = int(req.get("since") or 0) if req.get("epoch") == epoch else 0
@@ -444,7 +464,7 @@ async def run(host, reset=False, allow_input_default=False):
                             cid = clips[-1]["id"] + 1
                         ts = int(req.get("ts") or time.time())
                         if kind == "text":
-                            text = str(req.get("text", ""))[:MAX_CLIP_TEXT]
+                            text = req.get("text", "")
                             if not text.strip():
                                 await ws.send(json.dumps({"type": "push_error", "message": "空文本"}))
                                 continue
@@ -522,8 +542,8 @@ async def run(host, reset=False, allow_input_default=False):
                              width=entry["width"], height=entry["height"], ts=ts)
                         await ws.send(json.dumps({"type": "push_ok", "id": cid, "kind": "image", "bytes": len(buf), "ts": ts}))
                     elif op == "pin":
-                        text = str(req.get("text", ""))[:MAX_CLIP_TEXT]
-                        original = str(req.get("original", ""))[:MAX_CLIP_TEXT]
+                        text = req.get("text", "")
+                        original = req.get("original", "")
                         if not text.strip():
                             await ws.send(json.dumps({"type": "pin_error", "message": "空文本"}))
                             continue
@@ -549,7 +569,7 @@ async def run(host, reset=False, allow_input_default=False):
                     elif op == "deliver":
                         kind = req.get("kind")
                         if kind == "text":
-                            text = str(req.get("text", ""))[:MAX_CLIP_TEXT]
+                            text = req.get("text", "")
                             if not text.strip():
                                 await ws.send(json.dumps({"type": "deliver_error", "message": "空文本"}))
                                 continue

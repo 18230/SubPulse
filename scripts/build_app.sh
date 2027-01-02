@@ -22,7 +22,7 @@ SDK_PATH="$(xcrun --show-sdk-path)"
 swiftc -O \
   -sdk "$SDK_PATH" \
   -target arm64-apple-macos14.0 \
-  -swift-version 5 \
+  -swift-version 6 \
   -framework AppKit \
   -framework SwiftUI \
   -framework ScreenCaptureKit \

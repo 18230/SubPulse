@@ -4,12 +4,14 @@ import SwiftUI
 
 @MainActor
 final class SettingsStore: ObservableObject {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let keyStore: TranslationKeyStore
+    @Published private(set) var apiKeyWarning: String?
 
-    @Published var smartVAD = UserDefaults.standard.object(forKey: "smartVAD") as? Bool ?? true {
+    @Published var smartVAD: Bool {
         didSet { defaults.set(smartVAD, forKey: "smartVAD") }
     }
-    @Published var glossary = UserDefaults.standard.string(forKey: "glossary") ?? "" {
+    @Published var glossary: String {
         didSet { defaults.set(glossary, forKey: "glossary") }
     }
     @Published var selectedModel: ASRModelOption {
@@ -65,7 +67,16 @@ final class SettingsStore: ObservableObject {
     }
 
     @Published var apiKey: String {
-        didSet { save(apiKey, for: .apiKey) }
+        didSet {
+            guard apiKey != oldValue || apiKeyWarning != nil else { return }
+            do {
+                try keyStore.write(apiKey)
+                defaults.removeObject(forKey: "apiKey")
+                apiKeyWarning = nil
+            } catch {
+                apiKeyWarning = "钥匙串更新失败，本次更改仅在当前会话生效。"
+            }
+        }
     }
 
     @Published var apiModel: String {
@@ -165,7 +176,7 @@ final class SettingsStore: ObservableObject {
         case formatDictationNumbers, cleanDictationFillers
         case duckVolumeWhileDictating, dictationPunctuation
         case translateSyncedClipboard
-        case translationBackend, apiBaseURL, apiKey, apiModel
+        case translationBackend, apiBaseURL, apiModel
         case showOriginalLine, clickThrough
         case allowVoiceInput, lastMobileHost, autoStartMobile, modelDownloadSource
         case desktopDictationEnabled, desktopDictationHotkey, customDesktopHotkey, translateVoiceInput
@@ -173,7 +184,11 @@ final class SettingsStore: ObservableObject {
         case overlayOriginX, overlayOriginY
     }
 
-    init() {
+    init(defaults: UserDefaults = .standard, keyStore: TranslationKeyStore = .appStore()) {
+        self.defaults = defaults
+        self.keyStore = keyStore
+        self.smartVAD = defaults.object(forKey: "smartVAD") as? Bool ?? true
+        self.glossary = defaults.string(forKey: "glossary") ?? ""
         self.allowVoiceInput = defaults.object(forKey: Key.allowVoiceInput.rawValue) as? Bool ?? true
         self.lastMobileHost = defaults.string(forKey: Key.lastMobileHost.rawValue) ?? ""
         self.autoStartMobile = defaults.object(forKey: Key.autoStartMobile.rawValue) as? Bool ?? true
@@ -200,7 +215,9 @@ final class SettingsStore: ObservableObject {
         self.audioSource = AudioSourceOption(rawValue: defaults.string(forKey: Key.audioSource.rawValue) ?? "") ?? .systemAudio
         self.translationBackend = TranslationBackend(rawValue: defaults.string(forKey: Key.translationBackend.rawValue) ?? "") ?? .localHyMT
         self.apiBaseURL = defaults.string(forKey: Key.apiBaseURL.rawValue) ?? "https://api.siliconflow.cn/v1"
-        self.apiKey = defaults.string(forKey: Key.apiKey.rawValue) ?? ""
+        let credential = keyStore.restore(from: defaults)
+        self.apiKey = credential.key
+        self.apiKeyWarning = credential.warning
         self.apiModel = defaults.string(forKey: Key.apiModel.rawValue) ?? "Qwen/Qwen2.5-7B-Instruct"
         self.showOriginalLine = defaults.object(forKey: Key.showOriginalLine.rawValue) as? Bool ?? true
         self.clickThrough = defaults.object(forKey: Key.clickThrough.rawValue) as? Bool ?? false

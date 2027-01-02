@@ -20,6 +20,69 @@ import org.robolectric.annotation.Config;
 public class PairingSmokeTest {
     @Rule public TemporaryFolder root = new TemporaryFolder();
 
+    @Test public void reusableClientsRespectHostPinAndServiceLifetime() throws Exception {
+        String uri = "subpulse://192.168.1.2:49832/" + "a".repeat(64) + "/v2_" + "b".repeat(43);
+        Pairing p = new Pairing(uri);
+        OkHttpClient client = p.shortClient(false);
+        assertSame(client, new Pairing(uri).shortClient(false));
+        assertSame(client.dispatcher(), p.shortClient(true).dispatcher());
+        assertSame(client.connectionPool(), p.shortClient(true).connectionPool());
+        assertEquals(3000, client.connectTimeoutMillis());
+        assertEquals(6000, p.shortClient(true).connectTimeoutMillis());
+        assertNotSame(client.dispatcher(), p.client().dispatcher());
+        assertNotSame(client, new Pairing(uri.replace("a".repeat(64), "c".repeat(64))).shortClient(false));
+        assertNotSame(p.shortClient(false), new Pairing(uri.replace("1.2:", "1.3:")).shortClient(false));
+    }
+
+    @Test(timeout=15000) public void switchingHostsEvictsOnlyIdleConnections() throws Exception {
+        String uri = "subpulse://192.168.1.2:49832/" + "a".repeat(64) + "/v2_" + "b".repeat(43);
+        Pairing pair = new Pairing(uri);
+        OkHttpClient old = pair.shortClient(false);
+        ConnectionPool pool = old.connectionPool();
+        // Use loopback HTTP to put a reusable idle connection and an unread response
+        // in the same pool. No pairing token or actual LAN service is involved.
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (ServerSocket server = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            server.setSoTimeout(4000);
+            Request request = new Request.Builder().url("http://127.0.0.1:" + server.getLocalPort()).build();
+            Future<Response> first = worker.submit(() -> old.newCall(request).execute());
+            try (Socket active = replyOnLoopback(server); Response response = first.get(4, TimeUnit.SECONDS)) {
+                Future<Response> second = worker.submit(() -> pair.shortClient(true).newCall(request).execute());
+                try (Socket idle = replyOnLoopback(server); Response done = second.get(4, TimeUnit.SECONDS)) {
+                    assertEquals("ok", done.body().string());
+                    assertEquals(1, pool.idleConnectionCount());
+                    assertSame(old, pair.shortClient(false));
+                    assertEquals(1, pool.idleConnectionCount());
+                    new Pairing(uri.replace("1.2:", "1.3:")).shortClient(false);
+                    assertEquals(0, pool.idleConnectionCount());
+                    assertEquals(1, pool.connectionCount());
+                    assertEquals("ok", response.body().string());
+                }
+            }
+        } finally {
+            worker.shutdownNow();
+            pool.evictAll();
+        }
+    }
+
+    private static Socket replyOnLoopback(ServerSocket server) throws IOException {
+        Socket socket = server.accept();
+        socket.setSoTimeout(4000);
+        BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+        String line;
+        while ((line = reader.readLine()) != null && !line.isEmpty()) { /* consume headers */ }
+        socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".getBytes(StandardCharsets.US_ASCII));
+        return socket;
+    }
+
+    @Test public void clipboardCountsCodePoints() {
+        String limit = "🙂".repeat(16000);
+        assertEquals(limit, ClipboardStore.syncText(limit, true));
+        assertNull(ClipboardStore.syncText(limit + "a", true));
+        assertEquals("🙂".repeat(15999) + "…", ClipboardStore.syncText(limit + "a", false));
+        assertNull(ClipboardStore.syncText("e\u0301".repeat(8001), true));
+    }
+
     @Test(timeout=30000) public void localMacAuthorization() throws Exception {
         String host = System.getenv("SUBPULSE_TEST_HOST");
         String runtime = System.getenv("SUBPULSE_TEST_RUNTIME");

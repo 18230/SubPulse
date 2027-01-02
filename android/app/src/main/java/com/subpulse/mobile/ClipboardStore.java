@@ -14,6 +14,14 @@ import org.json.JSONObject;
 /** Keeps the latest 10 synced clipboard items across Mac and phone (metadata in prefs, PNGs in app filesDir/clips). */
 final class ClipboardStore {
     static final int MAX_ITEMS = 10;
+    static final int MAX_CLIP_TEXT = 16_000; // Unicode code points, including the ellipsis
+
+    static String syncText(String text, boolean manual) {
+        if (text.length() <= MAX_CLIP_TEXT || text.codePointCount(0, text.length()) <= MAX_CLIP_TEXT) return text;
+        if (manual) return null;
+        return text.substring(0, text.offsetByCodePoints(0, MAX_CLIP_TEXT - 1)) + "…";
+    }
+
     private static final String PREFS = "clipboard_store";
     private static final String KEY_ITEMS = "items";
     private static final String KEY_LAST_ID = "last_id";

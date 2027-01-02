@@ -476,6 +476,8 @@ def run_server() -> None:
                     translated, mt_ms = mt.translate(
                         out["text"],
                         context=req.get("mt_context", ""),
+                        target_lang=req.get("target_lang") or "简体中文",
+                        source_lang=req.get("source_lang") or "",
                     )
                 emit(
                     {

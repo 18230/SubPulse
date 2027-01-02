@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,10 @@ const (
 	maxDictationBytes = 5 * 60 * 16000 * 2 // 5 minutes PCM16 16kHz mono
 	maxImageBytes     = 10 * 1024 * 1024
 	maxClipItems      = 10
+	disconnectGrace   = 5 * time.Second
+	approvalLifetime  = 2 * time.Minute
+	rejectionCooldown = 10 * time.Minute
+	maxPending        = 12
 	chunkSize         = 32000
 	controlLabel      = "control"
 	dictationLabel    = "dictation"
@@ -61,6 +66,7 @@ type ClipItem struct {
 }
 
 type pendingOffer struct {
+	Manual     bool   `json:"manual"`
 	ReqID      string `json:"reqId"`
 	DeviceID   string `json:"deviceId"`
 	DeviceName string `json:"deviceName"`
@@ -73,19 +79,23 @@ type answerItem struct {
 }
 
 type peerConn struct {
-	id          string
-	deviceID    string
-	deviceName  string
-	pc          *webrtc.PeerConnection
-	ctrl        *webrtc.DataChannel
-	dict        *webrtc.DataChannel
-	mu          sync.Mutex
-	activeGen   int
-	holding     bool
-	pcm         []byte
-	closed      bool
-	upload      *upload
-	downloading bool
+	manual          bool
+	disconnectTimer *time.Timer // protected by p.mu
+	disconnectEpoch uint64
+	approvalTimer   *time.Timer // protected by b.mu
+	id              string
+	deviceID        string
+	deviceName      string
+	pc              *webrtc.PeerConnection
+	ctrl            *webrtc.DataChannel
+	dict            *webrtc.DataChannel
+	mu              sync.Mutex
+	activeGen       int
+	holding         bool
+	pcm             []byte
+	closed          bool
+	upload          *upload
+	downloading     bool
 }
 
 type Bridge struct {
@@ -95,6 +105,8 @@ type Bridge struct {
 	macID      string
 	macName    string
 
+	devicesMu sync.Mutex // serialize snapshots with their delivery to Swift
+	pngMu     sync.Mutex // one full image decode at a time, independent of signaling and audio
 	outMu     sync.Mutex
 	wake      chan struct{}
 	binaryPCM bool
@@ -105,6 +117,7 @@ type Bridge struct {
 	translateEnabled bool
 	trusted          map[string]DeviceRecord
 	pending          map[string]DeviceRecord
+	deniedUntil      map[string]time.Time
 	peers            map[string]*peerConn // by deviceID (active peer)
 	allPeers         map[*peerConn]struct{}
 	clips            []ClipItem
@@ -160,6 +173,11 @@ func (b *Bridge) loadOrCreateMacID() {
 	_ = os.WriteFile(p, []byte(b.macID), 0o600)
 }
 
+// Only trusted, directly connected peers get the real host name.
+func (b *Bridge) discoveryName() string {
+	return "Mac · " + strings.ToUpper(b.macID[:min(6, len(b.macID))])
+}
+
 func (b *Bridge) loadTrusted() {
 	p := filepath.Join(b.pairingDir, "web_devices.json")
 	data, err := os.ReadFile(p)
@@ -194,6 +212,8 @@ func (b *Bridge) saveTrustedLocked() {
 }
 
 func (b *Bridge) emitDevices() {
+	b.devicesMu.Lock()
+	defer b.devicesMu.Unlock()
 	b.mu.Lock()
 	pend := make([]DeviceRecord, 0, len(b.pending))
 	for _, d := range b.pending {
@@ -328,6 +348,7 @@ func (b *Bridge) handleOffer(offer pendingOffer) {
 
 	p := &peerConn{
 		id:         offer.ReqID,
+		manual:     offer.Manual,
 		deviceID:   offer.DeviceID,
 		deviceName: strings.TrimSpace(offer.DeviceName),
 		pc:         pc,
@@ -341,9 +362,7 @@ func (b *Bridge) handleOffer(offer pendingOffer) {
 	b.mu.Unlock()
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateDisconnected {
-			b.cleanupPeer(p)
-		}
+		b.connectionChanged(p, state)
 	})
 
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
@@ -410,11 +429,43 @@ func (b *Bridge) handleOffer(offer pendingOffer) {
 	b.mu.Unlock()
 }
 
-func (b *Bridge) cleanupPeer(p *peerConn) {
+func (b *Bridge) connectionChanged(p *peerConn, state webrtc.PeerConnectionState) {
+	if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+		b.cleanupPeer(p)
+		return
+	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.closed {
+		return
+	}
+	if state != webrtc.PeerConnectionStateDisconnected {
+		if p.disconnectTimer != nil {
+			p.disconnectTimer.Stop()
+			p.disconnectTimer = nil
+		}
+		return
+	}
+	if p.disconnectTimer == nil {
+		p.disconnectEpoch++
+		epoch := p.disconnectEpoch
+		p.disconnectTimer = time.AfterFunc(disconnectGrace, func() { b.closePeer(p, epoch) })
+	}
+}
+
+func (b *Bridge) cleanupPeer(p *peerConn) { b.closePeer(p, 0) }
+
+func (b *Bridge) closePeer(p *peerConn, epoch uint64) {
+	p.mu.Lock()
+	// A recovery can race a timer already queued on another goroutine.
+	if p.closed || (epoch != 0 && (p.disconnectTimer == nil || p.disconnectEpoch != epoch ||
+		p.pc.ConnectionState() != webrtc.PeerConnectionStateDisconnected)) {
 		p.mu.Unlock()
 		return
+	}
+	if p.disconnectTimer != nil {
+		p.disconnectTimer.Stop()
+		p.disconnectTimer = nil
 	}
 	p.closed = true
 	if p.upload != nil {
@@ -427,12 +478,16 @@ func (b *Bridge) cleanupPeer(p *peerConn) {
 	p.activeGen = 0
 	p.mu.Unlock()
 
-	_ = p.pc.Close()
-
 	b.mu.Lock()
 	delete(b.allPeers, p)
-	if cur, ok := b.peers[p.deviceID]; ok && cur == p {
+	if p.approvalTimer != nil {
+		p.approvalTimer.Stop()
+	}
+	removed := false
+	if b.peers[p.deviceID] == p {
 		delete(b.peers, p.deviceID)
+		_, removed = b.pending[p.deviceID]
+		delete(b.pending, p.deviceID)
 	}
 	disconnectGen := 0
 	if b.activeDictPeer == p && dictGen != 0 {
@@ -442,6 +497,10 @@ func (b *Bridge) cleanupPeer(p *peerConn) {
 	}
 	b.mu.Unlock()
 
+	if removed {
+		b.emitDevices()
+	}
+	_ = p.pc.Close()
 	if disconnectGen != 0 {
 		b.emit("disconnected", map[string]any{"session": disconnectGen})
 	}
@@ -454,10 +513,30 @@ func (b *Bridge) attachControl(p *peerConn, dc *webrtc.DataChannel) {
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 		if msg.IsString {
 			b.handleControlMsg(p, dc, msg.Data)
-		} else if b.isTrusted(p.deviceID) {
+		} else if b.isTrusted(p) {
 			b.receivePart(p, dc, msg.Data)
 		}
 	})
+}
+
+// Send a terminal response before closing so the browser stops auto-retrying.
+func (b *Bridge) rejectPeer(p *peerConn, reason string) {
+	b.sendJSON(p.ctrl, map[string]any{"type": "auth", "state": "denied", "reason": reason})
+	time.AfterFunc(500*time.Millisecond, func() { b.cleanupPeer(p) })
+}
+
+func (b *Bridge) expireApproval(p *peerConn) {
+	b.mu.Lock()
+	_, waiting := b.pending[p.deviceID]
+	if !waiting || b.peers[p.deviceID] != p {
+		b.mu.Unlock()
+		return
+	}
+	delete(b.pending, p.deviceID)
+	delete(b.peers, p.deviceID)
+	b.mu.Unlock()
+	b.rejectPeer(p, "expired")
+	b.emitDevices()
 }
 
 func (b *Bridge) registerOrAuthPeer(p *peerConn) {
@@ -466,12 +545,30 @@ func (b *Bridge) registerOrAuthPeer(p *peerConn) {
 		b.mu.Unlock()
 		return
 	}
+	now := time.Now()
+	for id, until := range b.deniedUntil {
+		if !until.After(now) {
+			delete(b.deniedUntil, id)
+		}
+	}
+	if _, blocked := b.deniedUntil[p.deviceID]; blocked && !p.manual {
+		b.mu.Unlock()
+		b.rejectPeer(p, "cooldown")
+		return
+	}
+	_, known := b.trusted[p.deviceID]
+	_, waiting := b.pending[p.deviceID]
+	if !known && !waiting && len(b.pending) >= maxPending {
+		b.mu.Unlock()
+		b.rejectPeer(p, "busy")
+		return
+	}
+	delete(b.deniedUntil, p.deviceID)
 	if old, ok := b.peers[p.deviceID]; ok && old != p {
 		go b.cleanupPeer(old)
 	}
 	b.peers[p.deviceID] = p
-	_, isTrusted := b.trusted[p.deviceID]
-	if isTrusted {
+	if known {
 		rec := b.trusted[p.deviceID]
 		rec.IP = "WebRTC 局域网"
 		rec.TS = time.Now().Unix()
@@ -485,6 +582,7 @@ func (b *Bridge) registerOrAuthPeer(p *peerConn) {
 		b.sendJSON(p.ctrl, map[string]any{
 			"type":             "auth",
 			"state":            "trusted",
+			"macName":          b.macName,
 			"clipV2":           true,
 			"targetLabel":      lbl,
 			"translateEnabled": tr,
@@ -494,25 +592,21 @@ func (b *Bridge) registerOrAuthPeer(p *peerConn) {
 		b.emit("seen", map[string]any{"peer": p.deviceName})
 		return
 	}
-	if _, alreadyPending := b.pending[p.deviceID]; !alreadyPending && len(b.pending) < 12 {
-		b.pending[p.deviceID] = DeviceRecord{
-			ID:   p.deviceID,
-			Name: p.deviceName,
-			IP:   "WebRTC 局域网",
-			TS:   time.Now().Unix(),
-		}
+	b.pending[p.deviceID] = DeviceRecord{
+		ID: p.deviceID, Name: p.deviceName, IP: "WebRTC 局域网", TS: now.Unix(),
 	}
+	p.approvalTimer = time.AfterFunc(approvalLifetime, func() { b.expireApproval(p) })
 	code := strings.ToUpper(p.deviceID[:8])
 	b.mu.Unlock()
 	b.sendJSON(p.ctrl, map[string]any{"type": "auth", "state": "pending", "code": code})
 	b.emitDevices()
 }
 
-func (b *Bridge) isTrusted(devID string) bool {
+func (b *Bridge) isTrusted(p *peerConn) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	_, ok := b.trusted[devID]
-	return ok
+	_, ok := b.trusted[p.deviceID]
+	return ok && b.peers[p.deviceID] == p
 }
 
 func (b *Bridge) handleControlMsg(p *peerConn, dc *webrtc.DataChannel, raw []byte) {
@@ -525,9 +619,7 @@ func (b *Bridge) handleControlMsg(p *peerConn, dc *webrtc.DataChannel, raw []byt
 		b.sendJSON(dc, map[string]any{"type": "pong"})
 		return
 	}
-	if !b.isTrusted(p.deviceID) {
-		code := strings.ToUpper(p.deviceID[:8])
-		b.sendJSON(dc, map[string]any{"type": "auth", "state": "pending", "code": code})
+	if !b.isTrusted(p) {
 		return
 	}
 
@@ -557,7 +649,7 @@ func (b *Bridge) handleControlMsg(p *peerConn, dc *webrtc.DataChannel, raw []byt
 		go func() { b.sendImage(p, dc, int64(id)); p.mu.Lock(); p.downloading = false; p.mu.Unlock() }()
 	case "clip_push":
 		text, _ := req["text"].(string)
-		b.pushClip(dc, "", "text", []byte(text))
+		b.pushClip(p, dc, "", "text", []byte(text))
 	case "clip_push_image":
 		raw, _ := req["data"].(string)
 		data, err := base64.StdEncoding.DecodeString(raw)
@@ -565,11 +657,11 @@ func (b *Bridge) handleControlMsg(p *peerConn, dc *webrtc.DataChannel, raw []byt
 			b.clipError(dc, "", "图片转换失败")
 			return
 		}
-		b.pushClip(dc, "", "image", data)
+		b.pushClip(p, dc, "", "image", data)
 	case "clip_pin":
 		text, _ := req["text"].(string)
 		original, _ := req["original"].(string)
-		if strings.TrimSpace(text) != "" {
+		if validClipText(text) && validClipText(original) && strings.TrimSpace(text) != "" {
 			b.emit("clip_pin", map[string]any{"text": text, "original": original})
 		}
 
@@ -650,7 +742,7 @@ func (b *Bridge) handleControlMsg(p *peerConn, dc *webrtc.DataChannel, raw []byt
 
 func (b *Bridge) attachDictation(p *peerConn, dc *webrtc.DataChannel) {
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-		if !b.isTrusted(p.deviceID) {
+		if !b.isTrusted(p) {
 			b.sendJSON(dc, map[string]any{"type": "finished", "outcome": "failed", "message": "请先在电脑端允许此设备"})
 			return
 		}
@@ -850,6 +942,9 @@ func (b *Bridge) handleStdinLine(line []byte) {
 		kind, _ := msg["kind"].(string)
 		text, _ := msg["text"].(string)
 		orig, _ := msg["original"].(string)
+		if !validClipText(text) || !validClipText(orig) {
+			return
+		}
 		tr, _ := msg["translated"].(bool)
 		ts := int64(time.Now().Unix())
 		if v, ok := msg["ts"].(float64); ok {
@@ -875,6 +970,9 @@ func (b *Bridge) handleStdinLine(line []byte) {
 		}
 		text, _ := msg["text"].(string)
 		orig, _ := msg["original"].(string)
+		if !validClipText(text) || !validClipText(orig) {
+			return
+		}
 		tr, _ := msg["translated"].(bool)
 		b.mu.Lock()
 		for i := range b.clips {
@@ -897,21 +995,30 @@ func (b *Bridge) handleStdinLine(line []byte) {
 			return
 		}
 		b.mu.Lock()
-		var notifyPeer *peerConn
-		if action == "allow" {
-			rec, ok := b.pending[devID]
-			if !ok {
-				rec = DeviceRecord{ID: devID, Name: "网页端", IP: "WebRTC 局域网", TS: time.Now().Unix()}
-			}
-			delete(b.pending, devID)
+		notifyPeer := b.peers[devID]
+		rec, waiting := b.pending[devID]
+		_, known := b.trusted[devID]
+		switch {
+		case action == "allow" && waiting && notifyPeer != nil:
 			b.trusted[devID] = rec
 			b.saveTrustedLocked()
-			notifyPeer = b.peers[devID]
-		} else if action == "deny" || action == "revoke" {
-			delete(b.pending, devID)
+		case action == "deny" && waiting, action == "revoke" && known:
+			delete(b.peers, devID)
 			delete(b.trusted, devID)
-			b.saveTrustedLocked()
-			notifyPeer = b.peers[devID]
+			if b.deniedUntil == nil {
+				b.deniedUntil = make(map[string]time.Time)
+			}
+			b.deniedUntil[devID] = time.Now().Add(rejectionCooldown)
+			if known {
+				b.saveTrustedLocked()
+			}
+		default:
+			b.mu.Unlock()
+			return
+		}
+		delete(b.pending, devID)
+		if notifyPeer != nil && notifyPeer.approvalTimer != nil {
+			notifyPeer.approvalTimer.Stop()
 		}
 		lbl := b.targetLabel
 		tr := b.translateEnabled
@@ -924,6 +1031,7 @@ func (b *Bridge) handleStdinLine(line []byte) {
 				b.sendJSON(notifyPeer.ctrl, map[string]any{
 					"type":             "auth",
 					"state":            "trusted",
+					"macName":          b.macName,
 					"clipV2":           true,
 					"targetLabel":      lbl,
 					"translateEnabled": tr,
@@ -931,8 +1039,7 @@ func (b *Bridge) handleStdinLine(line []byte) {
 				})
 				b.sendJSON(notifyPeer.ctrl, map[string]any{"type": "clip_list", "items": items})
 			} else {
-				b.sendJSON(notifyPeer.ctrl, map[string]any{"type": "auth", "state": "denied"})
-				go b.cleanupPeer(notifyPeer)
+				b.rejectPeer(notifyPeer, "denied")
 			}
 		}
 		b.emitDevices()
@@ -964,6 +1071,16 @@ func (b *Bridge) handleStdinLine(line []byte) {
 				b.finishDictSession(p, gen)
 			}
 		}
+	}
+}
+
+// Called under b.mu only after a successful heartbeat. Answers appended while
+// the request was in flight must remain queued for the next batch.
+func (b *Bridge) acknowledgeAnswersLocked(count int) {
+	// slices.Delete also clears the obsolete tail, releasing the SDP strings.
+	b.answersQueue = slices.Delete(b.answersQueue, 0, count)
+	if len(b.answersQueue) == 0 {
+		b.answersQueue = nil
 	}
 }
 
@@ -1002,7 +1119,7 @@ func (b *Bridge) signalLoop(stop <-chan struct{}) {
 		bodyBytes, _ := json.Marshal(map[string]any{
 			"waitMs":  wait,
 			"macId":   b.macID,
-			"name":    b.macName,
+			"name":    b.discoveryName(),
 			"answers": ans,
 		})
 		req, err := http.NewRequest("POST", strings.TrimRight(b.signalURL, "/")+"/api/rtc/mac/heartbeat", bytes.NewReader(bodyBytes))
@@ -1027,7 +1144,7 @@ func (b *Bridge) signalLoop(stop <-chan struct{}) {
 			backoff = min(8*time.Second, max(time.Second, backoff*2))
 		} else {
 			b.mu.Lock()
-			b.answersQueue = b.answersQueue[len(ans):]
+			b.acknowledgeAnswersLocked(len(ans))
 			more := len(b.answersQueue) > 0
 			connected := len(b.peers) > 0
 			b.mu.Unlock()
@@ -1126,7 +1243,7 @@ func main() {
 	}
 	b.loadOrCreateMacID()
 	b.loadTrusted()
-	b.emit("listening", map[string]any{"macId": b.macID})
+	b.emit("listening", map[string]any{"macId": b.macID, "discoveryName": b.discoveryName()})
 	b.emitDevices()
 
 	stop := make(chan struct{})

@@ -14,8 +14,12 @@ struct WebBridgeHarness {
         var launches = 0
         server.onReady = { launches += 1 }
         server.onFailure = { message in preconditionFailure("Unexpected shutdown: \(message)") }
+        var denyFirst = env["SUBPULSE_TEST_REAPPLY"] == "1"
         server.onDevices = { requests, _ in
-            for device in requests where device.isWeb { server.decide(device, action: "allow") }
+            for device in requests where device.isWeb {
+                server.decide(device, action: denyFirst ? "deny" : "allow")
+                denyFirst = false
+            }
         }
         var count = 0, samples = 0
         server.onConnection = { mode in if mode != nil { samples = 0 } }

@@ -68,7 +68,6 @@ public class MainActivity extends Activity {
     private boolean autoConnectAttempted;
     private int translateSyncRev;
     private volatile WebSocket heartbeatSocket;
-    private volatile OkHttpClient heartbeatClient;
     private final HoldGesture gesture = new HoldGesture();
     private boolean handsFreeLocked;
     private long lockedStartMs;
@@ -1287,7 +1286,7 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            final OkHttpClient client = p.client(3);
+            final OkHttpClient client = p.shortClient(false);
             final AtomicBoolean done = new AtomicBoolean();
             final WebSocket socket = p.connect(client, "clipboard", new WebSocketListener() {
                 void finish(boolean ok) {
@@ -1299,7 +1298,6 @@ public class MainActivity extends Activity {
                                 : (item.isImage() ? "已复制图片（电脑未连接）" : "已复制到手机剪贴板（电脑未连接）"));
                         }
                     });
-                    client.dispatcher().executorService().shutdown();
                 }
                 public void onOpen(WebSocket ws, Response response) {
                     try {
@@ -1339,7 +1337,7 @@ public class MainActivity extends Activity {
         try { p = new Pairing(rawPair); } catch (Exception e) { toast("请先连接电脑"); return; }
         final boolean unpin = item.id == pinnedClipId;
         try {
-            final OkHttpClient client = p.client(3);
+            final OkHttpClient client = p.shortClient(false);
             final AtomicBoolean done = new AtomicBoolean();
             final WebSocket socket = p.connect(client, "clipboard", new WebSocketListener() {
                 void finish(boolean ok, String err) {
@@ -1355,7 +1353,6 @@ public class MainActivity extends Activity {
                             toast(err != null ? err : "操作失败");
                         }
                     });
-                    client.dispatcher().executorService().shutdown();
                 }
                 public void onOpen(WebSocket ws, Response response) {
                     try {
@@ -1465,7 +1462,11 @@ public class MainActivity extends Activity {
             if (manual) toast("手机剪贴板为空");
             return;
         }
-        String capped = text.length() > 16000 ? text.substring(0, 16000) : text;
+        String capped = ClipboardStore.syncText(text, manual);
+        if (capped == null) {
+            toast("文字超过 16000 字，请分段发送");
+            return;
+        }
         String sig = ClipboardStore.sha256(capped);
         if (!manual && sig.equals(clipStore.lastPushedSig())) return;
         pushTextToMac(capped, sig, rawPair, manual);
@@ -1478,7 +1479,7 @@ public class MainActivity extends Activity {
         final long ts = System.currentTimeMillis() / 1000L;
         clipPushInFlight = true;
         try {
-            final OkHttpClient client = p.client(3);
+            final OkHttpClient client = p.shortClient(false);
             final AtomicBoolean done = new AtomicBoolean();
             final WebSocket socket = p.connect(client, "clipboard", new WebSocketListener() {
                 void finish(boolean ok, String err) {
@@ -1488,7 +1489,6 @@ public class MainActivity extends Activity {
                         if (isFinishing() || isDestroyed()) return;
                         if (!ok && manual) toast(err != null ? err : "同步失败");
                     });
-                    client.dispatcher().executorService().shutdown();
                 }
                 public void onOpen(WebSocket ws, Response response) {
                     try {
@@ -1575,14 +1575,13 @@ public class MainActivity extends Activity {
             final long id = clipStore.nextPhoneClipId();
             final long ts = System.currentTimeMillis() / 1000L;
             try {
-                final OkHttpClient client = p.client(6);
+                final OkHttpClient client = p.shortClient(true);
                 final AtomicBoolean done = new AtomicBoolean();
                 final WebSocket socket = p.connect(client, "clipboard", new WebSocketListener() {
                     void finish(boolean ok, String err) {
                         if (!done.compareAndSet(false, true)) return;
                         clipPushInFlight = false;
                         if (!ok && manual) runOnUiThread(() -> toast(err != null ? err : "图片发送失败"));
-                        client.dispatcher().executorService().shutdown();
                     }
                     public void onOpen(WebSocket ws, Response response) {
                         try {
@@ -1699,13 +1698,12 @@ public class MainActivity extends Activity {
         final String request = clipStore.listRequest();
         clipSyncInFlight = true;
         try {
-            final OkHttpClient client = p.client(3);
+            final OkHttpClient client = p.shortClient(false);
             final AtomicBoolean done = new AtomicBoolean();
             final WebSocket socket = p.connect(client, "clipboard", new WebSocketListener() {
                 void finish(WebSocket ws) {
                     if (!done.compareAndSet(false, true)) return;
                     clipSyncInFlight = false;
-                    client.dispatcher().executorService().shutdown();
                 }
                 public void onOpen(WebSocket ws, Response response) {
                     ws.send(p.token);
@@ -1775,7 +1773,7 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            final OkHttpClient client = p.client(6);
+            final OkHttpClient client = p.shortClient(true);
             final AtomicBoolean done = new AtomicBoolean();
             final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
             final WebSocket socket = p.connect(client, "clipboard", new WebSocketListener() {
@@ -1788,7 +1786,6 @@ public class MainActivity extends Activity {
                         if (ok && onReady != null) onReady.run();
                         else if (!ok && onReady != null) toast(errMsg != null ? errMsg : "图片加载失败");
                     });
-                    client.dispatcher().executorService().shutdown();
                 }
                 public void onOpen(WebSocket ws, Response response) {
                     ws.send(p.token);
@@ -1887,8 +1884,7 @@ public class MainActivity extends Activity {
         checkStatus = "正在连接 " + p.host + "…";
         int syncRev = translateSyncRev;
         try {
-            OkHttpClient client = p.client(3);
-            heartbeatClient = client;
+            OkHttpClient client = p.shortClient(false);
             AtomicBoolean done = new AtomicBoolean();
             WebSocket socket = p.connect(client, "check", new WebSocketListener() {
                 void finish(WebSocket ws, JSONObject reply) {
@@ -1900,7 +1896,6 @@ public class MainActivity extends Activity {
                     String syncedLabel = reply == null ? "" : reply.optString("targetLabel", "");
                     runOnUiThread(() -> {
                         if (heartbeatSocket == ws) heartbeatSocket = null;
-                        if (heartbeatClient == client) heartbeatClient = null;
                         if (!currentCheck(generation)) return;
                         if ("error".equals(result) && retryDiscovery) {
                             awaitingApproval = null;
@@ -1913,7 +1908,6 @@ public class MainActivity extends Activity {
                             finishCheck(confirmed, result, manual);
                         }
                     });
-                    client.dispatcher().executorService().shutdown();
                 }
                 public void onOpen(WebSocket ws, Response response) { ws.send(p.token); }
                 public void onMessage(WebSocket ws, String text) {
@@ -2107,12 +2101,6 @@ public class MainActivity extends Activity {
         WebSocket ws = heartbeatSocket;
         heartbeatSocket = null;
         if (ws != null) ws.cancel();
-        OkHttpClient c = heartbeatClient;
-        heartbeatClient = null;
-        if (c != null) {
-            c.dispatcher().cancelAll();
-            c.dispatcher().executorService().shutdown();
-        }
         heartbeatInFlight = false;
     }
 

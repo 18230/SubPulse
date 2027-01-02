@@ -43,7 +43,7 @@ async function roomIdForIP(ip) {
 export class LanRoom {
   constructor(state) {
     this.state = state;
-    this.macs = new Map();     // macId -> { name, seenAt }
+    this.macs = new Map();     // macId -> { seenAt }
     this.offers = new Map();   // reqId -> { macId, deviceId, deviceName, offerSdp, createdAt, sentAt }
     this.waiters = new Map();
     this.answers = new Map();  // reqId -> { macId, answerSdp, createdAt }
@@ -71,9 +71,8 @@ export class LanRoom {
       let body;
       try { body = await req.json(); } catch { return jsonResp({ error: "bad_json" }, 400); }
       const macId = typeof body.macId === "string" && /^[a-f0-9]{16,64}$/.test(body.macId) ? body.macId : "";
-      const name = typeof body.name === "string" ? body.name.trim().slice(0, 48) : "Mac";
       if (!macId) return jsonResp({ error: "bad_mac_id" }, 400);
-      this.macs.set(macId, { name: name || "Mac", seenAt: now });
+      this.macs.set(macId, { seenAt: now });
 
       if (Array.isArray(body.answers)) {
         for (const a of body.answers.slice(0, 8)) {
@@ -94,7 +93,7 @@ export class LanRoom {
         for (const [reqId, o] of this.offers) {
           if (o.macId !== macId || (o.sentAt && at - o.sentAt < 4000)) continue;
           o.sentAt = at;
-          pending.push({ reqId, deviceId: o.deviceId, deviceName: o.deviceName, offerSdp: o.offerSdp });
+          pending.push({ reqId, deviceId: o.deviceId, deviceName: o.deviceName, manual: o.manual, offerSdp: o.offerSdp });
         }
         return pending;
       };
@@ -131,7 +130,8 @@ export class LanRoom {
 
     if (p === "/api/rtc/peers" && req.method === "GET") {
       const peers = [];
-      for (const [macId, m] of this.macs) peers.push({ macId, name: m.name });
+      // Older clients still send their host name. Never publish it in a shared IP room.
+      for (const macId of this.macs.keys()) peers.push({ macId, name: "Mac · " + macId.slice(0,6).toUpperCase() });
       return jsonResp({ peers });
     }
 
@@ -148,7 +148,7 @@ export class LanRoom {
       const existing = this.offers.get(reqId) || this.answers.get(reqId);
       if (existing) return existing.macId === macId ? jsonResp({ok:true}) : jsonResp({error:"conflict"},409);
       if (this.offers.size >= 32) return jsonResp({ error: "busy" }, 429);
-      this.offers.set(reqId, { macId, deviceId, deviceName: deviceName || "iPhone 网页端", offerSdp: body.offerSdp, createdAt: now, sentAt: 0 });
+      this.offers.set(reqId, { macId, deviceId, deviceName: deviceName || "iPhone 网页端", manual: body.manual === true, offerSdp: body.offerSdp, createdAt: now, sentAt: 0 });
       this.waiters.get(macId)?.();
       return jsonResp({ ok: true });
     }
@@ -309,6 +309,7 @@ export default {
       h.set("cache-control", "public, max-age=60, s-maxage=300");
       h.set("x-content-type-options", "nosniff");
       h.set("referrer-policy", "strict-origin-when-cross-origin");
+      h.set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
       return new Response(r.body, { status: r.status, headers: h });
     }
 
